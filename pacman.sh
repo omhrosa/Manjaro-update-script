@@ -1,29 +1,34 @@
 #!/bin/bash
 # System update/maintenance script for Manjaro.
 
-# Define UI colors
-cyan='\033[38;5;38m'
-red='\033[38;5;162m'
-yellow='\033[38;5;178m'
-orange='\033[38;5;173m'
-green='\033[38;5;77m'
-purple='\033[38;5;105m'
-blue='\033[38;5;39m'
-reset='\033[0m'
+# UI colors
+cyan='\033[38;5;38m'     # Operation headings: Checking / Running / current action
+red='\033[38;5;162m'     # Errors: failure / abort / dangerous condition
+yellow='\033[38;5;178m'  # Warnings: skipped actions / user decisions / attention needed
+orange='\033[38;5;173m'  # Values: numbers / targets / versions / highlighted data
+green='\033[38;5;77m'    # Success: OK / completed / nothing needs action
+purple='\033[38;5;105m'  # Major section headers
+gray='\033[38;5;245m'    # Secondary information / metadata
+reset='\033[0m'           # Reset terminal color
+
+# Print exactly three blank lines between distinct operations.
+ui_gap() {
+    printf '\n\n\n'
+}
 
 # Prevent two copies of the update script from running at the same time.
 # flock itself is required before the general dependency pass can run.
 if ! command -v flock > /dev/null 2>&1; then
-    echo "Error: flock is required (package: util-linux). Install it and rerun."
+    echo -e "${red}Error: flock is required (package: util-linux). Install it and rerun.${reset}"
     exit 1
 fi
 UPDATE_LOCK="${XDG_RUNTIME_DIR:-/tmp}/manjaro-update-${UID}.lock"
 exec 9>"$UPDATE_LOCK" || {
-    echo "Error: could not open update lock file: $UPDATE_LOCK"
+    echo -e "${red}Error: could not open update lock file: ${orange}$UPDATE_LOCK${reset}"
     exit 1
 }
 if ! flock -n 9; then
-    echo "Another instance of the update script is already running. Exiting."
+    echo -e "${red}Another instance of the update script is already running. Exiting.${reset}"
     exit 1
 fi
 
@@ -161,12 +166,12 @@ clock_sanity_gate() {
             ((drift_ms <= max_drift_ms)) && return 0
             echo "ERROR: Clock drift ~${drift_ms}ms (limit ${max_drift_ms}ms). Updates will fail (PGP/HTTPS)."
         else
-            echo "ERROR: Clock not synchronized (can't read NTP offset)."
+            echo -e "${red}ERROR: Clock not synchronized (can't read NTP offset).${reset}"
         fi
 
         if [[ "$auto_tried" == false ]]; then
             auto_tried=true
-            echo "Trying one automatic NTP resync..."
+            echo -e "${cyan}Trying one automatic NTP resync...${reset}"
             sudo systemctl restart systemd-timesyncd || true
             sleep 5
             continue
@@ -179,11 +184,11 @@ clock_sanity_gate() {
                 sleep 5
                 ;;
             e)
-                echo "Exiting. Fix time sync and rerun."
+                echo -e "${red}Exiting. Fix time sync and rerun.${reset}"
                 exit 1
                 ;;
             *)
-                echo "Invalid choice. Exiting."
+                echo -e "${yellow}Invalid choice. Exiting.${reset}"
                 exit 1
                 ;;
         esac
@@ -281,11 +286,10 @@ install_detected_dependencies() {
     ((${#MISSING_CMDS[@]} == 0)) && return 0
 
     local ans p
-    echo
     echo -e "${yellow}Missing dependencies detected.${reset}"
-    echo -e "${orange}Missing commands:${reset} ${MISSING_CMDS[*]}"
-    ((${#MISSING_REPO_PKGS[@]})) && echo -e "${orange}Repo packages:${reset} ${MISSING_REPO_PKGS[*]}"
-    ((${#MISSING_AUR_PKGS[@]})) && echo -e "${orange}AUR packages:${reset} ${MISSING_AUR_PKGS[*]}"
+    echo -e "${gray}Missing commands:${reset} ${orange}${MISSING_CMDS[*]}${reset}"
+    ((${#MISSING_REPO_PKGS[@]})) && echo -e "${gray}Repo packages:${reset} ${orange}${MISSING_REPO_PKGS[*]}${reset}"
+    ((${#MISSING_AUR_PKGS[@]})) && echo -e "${gray}AUR packages:${reset} ${orange}${MISSING_AUR_PKGS[*]}${reset}"
     echo -ne "${yellow}Install all missing dependencies now? [y/N]: ${reset}"
     read -r ans
     [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]] || return 1
@@ -349,20 +353,19 @@ if [[ -f "$SUCCESS_STAMP" ]]; then
         ((seconds_diff < 0)) && seconds_diff=0
         days=$((seconds_diff / 86400))
         hours=$(((seconds_diff % 86400) / 3600))
-        echo -e "${blue}Time since last successful update: ${orange}${days}${reset} days and ${orange}${hours}${reset} hours"
+        echo -e "${gray}Time since last successful update: ${orange}${days}${reset} days and ${orange}${hours}${reset} hours"
     else
-        echo -e "${red}Last successful update timestamp is invalid.${reset}"
+        echo -e "${yellow}Last successful update timestamp is invalid.${reset}"
     fi
 else
-    echo -e "${red}No successful update timestamp found yet.${reset}"
+    echo -e "${yellow}No successful update timestamp found yet.${reset}"
 fi
-echo
-echo
 
 # Gate the run on basic NVMe SMART health.
 # smartctl uses a bitmask exit status: bits 0-2 are command/device-access failures,
 # while higher bits can report SMART findings even when the command itself succeeded.
-echo -e "\n${orange}Checking NVMe SMART health...${reset}"
+ui_gap
+echo -e "${cyan}Checking NVMe SMART health...${reset}"
 root_src="$(findmnt -n -o SOURCE / 2> /dev/null)"
 root_src="${root_src%%[*}"
 [[ -n "$root_src" && "$root_src" == /dev/* ]] && root_src="$(realpath "$root_src" 2> /dev/null || echo "$root_src")"
@@ -373,8 +376,8 @@ while true; do
     disk="/dev/$pk"
 done
 if [[ -z "$disk" || "$disk" != /dev/* ]]; then
-    echo -e "\n${red}Error: could not detect OS disk device for /.${reset}"
-    echo -e "\n${red}Exiting script...${reset}"
+    echo -e "${red}Error: could not detect OS disk device for /.${reset}"
+    echo -e "${red}Exiting script...${reset}"
     read -r
     exit 1
 fi
@@ -382,8 +385,7 @@ SMART_DEV="$disk"
 if [[ "$SMART_DEV" =~ ^/dev/nvme[0-9]+n[0-9]+p[0-9]+$ ]]; then
     SMART_DEV="${SMART_DEV%p*}"
 fi
-echo
-echo -e "Device: ${blue}${SMART_DEV}${reset}"
+echo -e "${gray}Device:${reset} ${orange}${SMART_DEV}${reset}"
 
 while true; do
     smart_err="/tmp/manjaro/smartctl.err"
@@ -393,13 +395,11 @@ while true; do
 
     # smartctl bits 0-2 mean the command/device access itself failed.
     if (((st & 7) != 0)); then
-        echo -e "\n${red}Error: smartctl could not reliably read ${SMART_DEV} (exit ${st}).${reset}"
+        echo -e "${red}Error: smartctl could not reliably read ${SMART_DEV} (exit ${st}).${reset}"
         [[ -s "$smart_err" ]] && cat "$smart_err"
         while true; do
-            echo
             echo -ne "${yellow}(r)etry SMART check or (e)xit script: ${reset}"
             read -r choice
-            echo
             case "${choice,,}" in
                 r) break ;;
                 e)
@@ -407,7 +407,7 @@ while true; do
                     exit 1
                     ;;
                 *)
-                    echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                    echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                     ;;
             esac
         done
@@ -442,12 +442,10 @@ print("|".join([crit, v("temperature"), v("available_spare"),
     parse_status=$?
 
     if ((parse_status != 0)); then
-        echo -e "\n${red}Error: could not parse smartctl JSON output for ${SMART_DEV}.${reset}"
+        echo -e "${red}Error: could not parse smartctl JSON output for ${SMART_DEV}.${reset}"
         while true; do
-            echo
             echo -ne "${yellow}(r)etry SMART check or (e)xit script: ${reset}"
             read -r choice
-            echo
             case "${choice,,}" in
                 r) break ;;
                 e)
@@ -455,7 +453,7 @@ print("|".join([crit, v("temperature"), v("available_spare"),
                     exit 1
                     ;;
                 *)
-                    echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                    echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                     ;;
             esac
         done
@@ -493,20 +491,17 @@ print("|".join([crit, v("temperature"), v("available_spare"),
     } >> "$log_path"
 
     if [[ "$health_ok" == false ]]; then
-        echo -e "\n${red}SMART health looks BAD.${reset}"
-        echo
-        echo -e "SMART overall passed:${reset} ${orange}${smart_passed}${reset}"
-        echo -e "Critical Warning:${reset} ${orange}${crit}${reset}"
-        echo -e "Temperature:${reset} ${orange}${temp}${reset} C"
-        echo -e "Available Spare:${reset} ${orange}${spare}${reset}%  Threshold:${reset} ${orange}${thresh}${reset}%"
-        echo -e "Percentage Used:${reset} ${orange}${used}${reset}%"
-        echo -e "Media/Data Integrity Errors:${reset} ${orange}${media_err}${reset}"
-        echo -e "Error Log Entries:${reset} ${orange}${err_log}${reset}"
+        echo -e "${red}SMART health looks BAD.${reset}"
+        echo -e "${gray}SMART overall passed:${reset} ${orange}${smart_passed}${reset}"
+        echo -e "${gray}Critical Warning:${reset} ${orange}${crit}${reset}"
+        echo -e "${gray}Temperature:${reset} ${orange}${temp}${reset} C"
+        echo -e "${gray}Available Spare:${reset} ${orange}${spare}${reset}%  Threshold:${reset} ${orange}${thresh}${reset}%"
+        echo -e "${gray}Percentage Used:${reset} ${orange}${used}${reset}%"
+        echo -e "${gray}Media/Data Integrity Errors:${reset} ${orange}${media_err}${reset}"
+        echo -e "${gray}Error Log Entries:${reset} ${orange}${err_log}${reset}"
         while true; do
-            echo
             echo -ne "${yellow}(r)etry SMART check or (e)xit script: ${reset}"
             read -r choice
-            echo
             case "${choice,,}" in
                 r) break ;;
                 e)
@@ -514,7 +509,7 @@ print("|".join([crit, v("temperature"), v("available_spare"),
                     exit 1
                     ;;
                 *)
-                    echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                    echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                     ;;
             esac
         done
@@ -522,18 +517,16 @@ print("|".join([crit, v("temperature"), v("available_spare"),
     fi
 
     if [[ "$health_warn" == true ]]; then
-        echo -e "\n${yellow}SMART reports warnings. Backups recommended.${reset}"
-        echo
-        echo -e "SMART overall passed:${reset} ${orange}${smart_passed}${reset}"
-        echo -e "Critical Warning:${reset} ${orange}${crit}${reset}"
-        echo -e "Temperature:${reset} ${orange}${temp}${reset} C"
-        echo -e "Available Spare:${reset} ${orange}${spare}${reset}%  Threshold:${reset} ${orange}${thresh}${reset}%"
-        echo -e "Percentage Used:${reset} ${orange}${used}${reset}%"
-        echo -e "Media/Data Integrity Errors:${reset} ${orange}${media_err}${reset}"
-        echo -e "Error Log Entries:${reset} ${orange}${err_log}${reset}"
+        echo -e "${yellow}SMART reports warnings. Backups recommended.${reset}"
+        echo -e "${gray}SMART overall passed:${reset} ${orange}${smart_passed}${reset}"
+        echo -e "${gray}Critical Warning:${reset} ${orange}${crit}${reset}"
+        echo -e "${gray}Temperature:${reset} ${orange}${temp}${reset} C"
+        echo -e "${gray}Available Spare:${reset} ${orange}${spare}${reset}%  Threshold:${reset} ${orange}${thresh}${reset}%"
+        echo -e "${gray}Percentage Used:${reset} ${orange}${used}${reset}%"
+        echo -e "${gray}Media/Data Integrity Errors:${reset} ${orange}${media_err}${reset}"
+        echo -e "${gray}Error Log Entries:${reset} ${orange}${err_log}${reset}"
         echo -ne "${yellow}Proceed anyway? (y)es or (e)xit script: ${reset}"
         read -r go
-        echo
         if [[ "${go,,}" != "y" ]]; then
             echo -e "${red}Exiting script...${reset}"
             exit 1
@@ -541,15 +534,15 @@ print("|".join([crit, v("temperature"), v("available_spare"),
         break
     fi
 
-    echo -e "\n${green}SMART OK (temp ${temp}C, used ${used}%)${reset}"
+    echo -e "${green}SMART OK (temp ${temp}C, used ${used}%)${reset}"
     break
 done
-echo -e "\n"
-echo -e "\n${orange}Checking for btrfs snapshots...${reset}"
+ui_gap
+echo -e "${cyan}Checking for Btrfs snapshots...${reset}"
 if [[ ! -d "/.snapshots" ]]; then
-    echo -e "\n${red}Error: /.snapshots not found.${reset}"
+    echo -e "${red}Error: /.snapshots not found.${reset}"
     echo -e "${yellow}Btrfs snapshots are not mounted/configured for root.${reset}"
-    echo -e "\n${red}Exiting script...${reset}"
+    echo -e "${red}Exiting script...${reset}"
     read -r
     exit 1
 fi
@@ -585,12 +578,10 @@ while true; do
         break
     fi
 
-    echo -e "\n${red}Error: snapper list failed (config: ${SNAPPER_CONFIG}).${reset}"
+    echo -e "${red}Error: snapper list failed (config: ${SNAPPER_CONFIG}).${reset}"
     while true; do
-        echo
         echo -ne "${yellow}(r)etry or (e)xit script: ${reset}"
         read -r choice
-        echo
         case "${choice,,}" in
             r) break ;;
             e)
@@ -598,7 +589,7 @@ while true; do
                 exit 1
                 ;;
             *)
-                echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                 ;;
         esac
     done
@@ -606,7 +597,7 @@ done
 
 recent_snapshot_found=false
 if ((${#all_snapshot_lines[@]} > 0)); then
-    echo -e "\n${cyan}All Btrfs snapshots (newest to oldest):${reset}"
+    echo -e "${cyan}All Btrfs snapshots (newest to oldest):${reset}"
     for line in "${all_snapshot_lines[@]}"; do
         IFS='|' read -r epoch num sdate desc <<< "$line"
         echo -e "${reset}${num}${reset}  ${sdate}  ${desc}"
@@ -615,30 +606,27 @@ if ((${#all_snapshot_lines[@]} > 0)); then
         fi
     done
 else
-    echo -e "\n${yellow}No Btrfs snapshots found.${reset}"
+    echo -e "${yellow}No Btrfs snapshots found.${reset}"
 fi
 
 if [[ "$recent_snapshot_found" == true ]]; then
-    echo -e "\n${green}Found Btrfs snapshot 7 days or newer, continuing...${reset}"
-    echo -e "\n\n"
+    echo -e "${green}Found Btrfs snapshot 7 days or newer, continuing...${reset}"
 else
-    echo -e "\n${yellow}No snapshots found from the last 7 days.${reset}"
+    echo -e "${yellow}No snapshots found from the last 7 days.${reset}"
     snapshot_desc="Update-$(date +%F_%H-%M-%S)"
     new_num=""
     while true; do
-        echo -e "\n${cyan}Creating snapshot: ${orange}${snapshot_desc}${reset}"
+        echo -e "${cyan}Creating snapshot: ${orange}${snapshot_desc}${reset}"
         new_num="$(sudo snapper -c "$SNAPPER_CONFIG" create --description "$snapshot_desc" --print-number 2> /dev/null)"
         snap_status=$?
         if ((snap_status == 0)) && [[ "$new_num" =~ ^[0-9]+$ ]]; then
-            echo -e "\n${green}Snapshot created: #${new_num} ${orange}${snapshot_desc}${reset}"
+            echo -e "${green}Snapshot created: ${orange}#${new_num} ${snapshot_desc}${reset}"
             break
         fi
-        echo -e "\n${red}Error: snapper snapshot creation failed.${reset}"
+        echo -e "${red}Error: snapper snapshot creation failed.${reset}"
         while true; do
-            echo
             echo -ne "${yellow}(r)etry snapshot or (e)xit script: ${reset}"
             read -r choice
-            echo
             case "${choice,,}" in
                 r) break ;;
                 e)
@@ -646,24 +634,21 @@ else
                     exit 1
                     ;;
                 *)
-                    echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                    echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                     ;;
             esac
         done
     done
     while true; do
-        echo -e "\n${cyan}Updating GRUB config...${reset}"
+        echo -e "${cyan}Updating GRUB config...${reset}"
         if sudo grub-mkconfig -o /boot/grub/grub.cfg; then
-            echo -e "\n${green}GRUB updated successfully.${reset}"
-            echo -e "\n\n"
+            echo -e "${green}GRUB updated successfully.${reset}"
             break
         fi
-        echo -e "\n${red}Error: grub-mkconfig failed.${reset}"
+        echo -e "${red}Error: grub-mkconfig failed.${reset}"
         while true; do
-            echo
             echo -ne "${yellow}(r)etry grub update or (e)xit script: ${reset}"
             read -r choice
-            echo
             case "${choice,,}" in
                 r) break ;;
                 e)
@@ -671,7 +656,7 @@ else
                     exit 1
                     ;;
                 *)
-                    echo -e "${red}Please answer with (r)etry or (e)xit.${reset}"
+                    echo -e "${yellow}Please answer with (r)etry or (e)xit.${reset}"
                     ;;
             esac
         done
@@ -748,10 +733,8 @@ else
     NO_ISSUE_PERCENT=-1
     PERCENT_TEXT="N/A"
 fi
-echo -e "No issue: ${orange}${PERCENT_TEXT}${reset}%  Total votes: ${VOTERS:-0}"
-echo
-echo
-echo
+ui_gap
+echo -e "${gray}No issue:${reset} ${orange}${PERCENT_TEXT}%${reset}  ${gray}Total votes:${reset} ${orange}${VOTERS:-0}${reset}"
 get_gnome_version() {
     local version
     version="$(gnome-shell --version 2> /dev/null | awk 'NF {print $NF; exit}')"
@@ -775,15 +758,16 @@ percent=$(awk -v u="$used" -v t="$total" 'BEGIN { printf "%.1f", (u/t)*100 }')
 used_gb=$(awk -v u="$used" 'BEGIN { printf "%.1f", u/1e9 }')
 explicit_count=$(pacman -Qe | wc -l)
 
-echo -e "${reset}Aur: ${orange}${aur_count}${reset}  Extensions: ${orange}${extensions_count}${reset}  Flatpaks: ${flatpak_count}"
-echo -e "${reset}Disk used: ${orange}${used_gb}${reset}GB (${percent}% full)  Programs: ${explicit_count}"
-echo -e "${reset}GNOME: ${orange}${gnome_version_before}${reset}"
+echo -e "${gray}AUR:${reset} ${orange}${aur_count}${reset}  ${gray}Extensions:${reset} ${orange}${extensions_count}${reset}  ${gray}Flatpaks:${reset} ${orange}${flatpak_count}${reset}"
+echo -e "${gray}Disk used:${reset} ${orange}${used_gb}GB${reset} (${percent}%$ full)  ${gray}Programs:${reset} ${orange}${explicit_count}${reset}"
+echo -e "${gray}GNOME:${reset} ${orange}${gnome_version_before}${reset}"
 
 # Run a command with consistent logging and error handling.
 # Shows status, captures failures, and preserves exit codes.
 run_command() {
     local pretty="$*"
-    echo -e "\n\n\n${cyan}Running: ${pretty}${reset}"
+    ui_gap
+    echo -e "${cyan}Running:${reset} ${orange}${pretty}${reset}"
     if (($# == 0)); then
         echo -e "${red}Error: run_command called with no arguments.${reset}"
         return 1
@@ -814,7 +798,7 @@ prompt_for_db_lock_resolution() {
             d)
                 echo -e "${cyan}Checking who holds the lock...${reset}" > /dev/tty
                 if sudo fuser -v /var/lib/pacman/db.lck > /dev/tty 2>&1; then
-                    echo -e "${red}Lock appears to be in use. Not deleting.${reset}" > /dev/tty
+                    echo -e "${yellow}Lock appears to be in use. Not deleting.${reset}" > /dev/tty
                     echo -e "${yellow}Close pamac/Octopi or kill the shown PID, then retry.${reset}" > /dev/tty
                 else
                     echo -e "${cyan}No process reported. Deleting lock file...${reset}" > /dev/tty
@@ -830,28 +814,28 @@ prompt_for_db_lock_resolution() {
                 exit 1
                 ;;
             *)
-                echo -e "${red}Invalid choice. Try again.${reset}" > /dev/tty
+                echo -e "${yellow}Invalid choice. Try again.${reset}" > /dev/tty
                 ;;
         esac
     done
 }
 if ((NO_ISSUE_PERCENT < 88 || VOTERS < 100)); then
-    echo -e "\n\n"
-    echo -ne "${red}Low 'No issue' percentage or low Voters count. (y)es to open Manjaro topic or any other key to continue: ${reset}"
+    echo -ne "${yellow}Low 'No issue' percentage or low Voters count. (y)es to open Manjaro topic or any other key to continue: ${reset}"
     read -r REPLY
     if [[ "${REPLY,,}" == "y" ]]; then
         xdg-open "$FIRST_TOPIC_URL" > /dev/null 2>&1 &
     fi
 
 fi
-echo -e "\n\n"
 echo -ne "${yellow}Proceed with the update? (n)o or any other key: ${reset}"
 read -rp "" update
 if [[ "${update,,}" = "n" ]]; then
     exit
 fi
 
-echo -e "\n\n\n\n${purple}$(printf '%*s' 49 '' | tr ' ' '-') Mirrors refresh $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
+ui_gap
+
+echo -e "${purple}$(printf '%*s' 49 '' | tr ' ' '-') Mirrors refresh $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
 
 # Refresh and validate mirror configuration for stable updates.
 # Rebuilds a sane mirrorlist and warns if the result is too small.
@@ -860,7 +844,7 @@ MIRRORLIST="/etc/pacman.d/mirrorlist"
 if [[ -f "$MIRRORLIST" ]]; then
     mirrorlist_age=$(($(date +%s) - $(stat -c %Y "$MIRRORLIST")))
     if ((mirrorlist_age < 7200)); then
-        echo -e "\n\n\n"
+        ui_gap
         echo -ne "${yellow}Mirrorlist refreshed within the last 2 hours. (r)efresh anyway or any other key to continue: ${reset}"
         read -r mirror_recent_choice
         if [[ "${mirror_recent_choice,,}" != "r" ]]; then
@@ -873,29 +857,24 @@ if [[ "$refresh_mirrors" == true ]]; then
         if run_command sudo pacman-mirrors --fasttrack 10 --api --protocols all --set-branch stable; then
             MIRRORLIST="/etc/pacman.d/mirrorlist"
             mirror_count=$(grep -c '^Server *= *' "$MIRRORLIST")
-            echo
-            echo -e "${reset}Mirrors saved: ${orange}$mirror_count${reset}"
+            echo -e "${gray}Mirrors saved:${reset} ${orange}$mirror_count${reset}"
             if ((mirror_count >= 6)); then
                 break
             else
                 if [[ -z "${mirror_prompt_shown:-}" ]]; then
-                    echo
-                    echo -ne "${red}Synced mirrors are less than 6.  ${yellow}(o)pen Manjaro status of mirrors page, or any other key to continue: ${reset}"
+                    echo -ne "${yellow}Synced mirrors are less than 6.  (o)pen Manjaro status of mirrors page, or any other key to continue: ${reset}"
                     read -r open_status
                     if [[ "${open_status,,}" == "o" ]]; then
                         xdg-open "https://repo.manjaro.org/" > /dev/null 2>&1 &
                     fi
                     mirror_prompt_shown=1
                 fi
-                echo
-                echo -e "${red}Mirror count too low.${reset}"
+                echo -e "${yellow}Mirror count too low.${reset}"
             fi
         else
-            echo
             echo -e "${red}Failed to refresh mirrors.${reset}"
         fi
         while true; do
-            echo
             echo -ne "${yellow}(r)etry Fasttrack  (u)se Global mirrors  (c)ontinue script  or (e)xit: ${reset}"
             read -r choice
             case "${choice,,}" in
@@ -906,22 +885,18 @@ if [[ "$refresh_mirrors" == true ]]; then
                     if run_command sudo pacman-mirrors --country all --api --protocols all --set-branch stable; then
                         MIRRORLIST="/etc/pacman.d/mirrorlist"
                         mirror_count=$(grep -c '^Server *= *' "$MIRRORLIST")
-                        echo
-                        echo -e "${reset}Mirrors saved: ${orange}$mirror_count${reset}"
+                        echo -e "${gray}Mirrors saved:${reset} ${orange}$mirror_count${reset}"
                         if ((mirror_count >= 6)); then
                             break 2 # done with mirror setup, exit both loops
                         else
-                            echo
-                            echo -e "${red}Mirror count too low.${reset}"
+                            echo -e "${yellow}Mirror count too low.${reset}"
                         fi
                     else
-                        echo
                         echo -e "${red}Global mirrors refresh failed.${reset}"
                     fi
                     ;;
                 c)
-                    echo
-                    echo -e "${cyan}Continuing script despite mirror issues...${reset}"
+                    echo -e "${yellow}Continuing script despite mirror issues...${reset}"
                     break 2 # break out of both loops, continue script
                     ;;
                 e)
@@ -929,8 +904,7 @@ if [[ "$refresh_mirrors" == true ]]; then
                     exit 1
                     ;;
                 *)
-                    echo
-                    echo -e "${red}Invalid choice. Please try again.${reset}"
+                    echo -e "${yellow}Invalid choice. Please try again.${reset}"
                     ;;
             esac
         done
@@ -939,27 +913,27 @@ fi
 
 ((++current_step))
 show_progress $current_step $total_steps
-echo -e "\n\n\n\n${purple}$(printf '%*s' 48 '' | tr ' ' '-') Packages updates $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
-echo -e "\n\n\n"
+ui_gap
+echo -e "${purple}$(printf '%*s' 48 '' | tr ' ' '-') Packages updates $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
+ui_gap
 
 # Dry run to check imminent updates volume
-echo -e "${yellow}Checking real update size (dry run)...${reset}"
+echo -e "${cyan}Checking real update size (dry run)...${reset}"
 prompt_for_db_lock_resolution
 sudo pacman -Syy --noconfirm > /dev/null
 mapfile -t repo_up < <(pacman -Qu 2> /dev/null)
 total_bytes=0
 if ((${#repo_up[@]} == 0)); then
-    echo -e "Packages to update (repo): 0"
-    echo -e "Total download size (repo): 0.00 MiB"
+    echo -e "${gray}Packages to update (repo):${reset} ${orange}0${reset}"
+    echo -e "${gray}Total download size (repo):${reset} ${orange}0.00 MiB${reset}"
 else
-    echo -e "Packages to update (repo): ${#repo_up[@]}"
+    echo -e "${gray}Packages to update (repo):${reset} ${orange}${#repo_up[@]}${reset}"
     printf '%s\n' "${repo_up[@]}" | sed 's/^/  - /'
     total_bytes="$(sudo pacman -Sup --print-format '%s\n' 2> /dev/null | awk '{s+=$1} END{print s+0}')"
-    awk -v b="$total_bytes" 'BEGIN{printf "Total download size (repo): %.2f MiB\n", b/1024/1024}'
+    awk -v b="$total_bytes" -v blue="$blue" -v orange="$orange" -v reset="$reset" 'BEGIN{printf "%sTotal download size (repo):%s %s%.2f MiB%s\n", blue, reset, orange, b/1024/1024, reset}'
 fi
 threshold_bytes=$((300 * 1024 * 1024))
 if ((total_bytes >= threshold_bytes)); then
-    echo
     echo -ne "${yellow}Proceed with the update? (n)o or any other key: ${reset}"
     read -rp "" update
     if [[ "${update,,}" = "n" ]]; then
@@ -969,7 +943,7 @@ fi
 
 # Helper function: replace_aur_with_repo.
 replace_aur_with_repo() {
-    echo -e "\n\n\n"
+    ui_gap
     echo -e "${cyan}Checking for AUR packages that now exist in Manjaro repos...${reset}"
 
     local exclude_file="$HOME/.aur_excluded_pkg"
@@ -996,8 +970,7 @@ replace_aur_with_repo() {
     mapfile -t aur_pkgs < <(pacman -Qm | awk '{print $1}' | sort)
 
     if ((${#aur_pkgs[@]} == 0)); then
-        echo
-        echo -e "${orange}No AUR packages detected.${green} Nothing to check.${reset}"
+        echo -e "${green}No AUR packages detected. Nothing to check.${reset}"
         return 0
     fi
 
@@ -1031,8 +1004,7 @@ replace_aur_with_repo() {
         fi
 
         {
-            echo
-            echo -e "${yellow}Fuzzy matches for '$aur_base' (from AUR '$aur_pkg'):${reset}"
+                echo -e "${yellow}Fuzzy matches for '$aur_base' (from AUR '$aur_pkg'):${reset}"
             local i=1
             for match in "${matches[@]}"; do
                 echo " [$i] $match"
@@ -1044,7 +1016,7 @@ replace_aur_with_repo() {
 
         local choice
         while true; do
-            echo -ne "${cyan}Choose number / 0 / x: ${reset}" > /dev/tty
+            echo -ne "${yellow}Choose number / 0 / x: ${reset}" > /dev/tty
             read -r choice < /dev/tty
             if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 0 && choice < i)); then
                 break
@@ -1070,7 +1042,7 @@ replace_aur_with_repo() {
 
         for aur in "${aur_pkgs[@]}"; do
             if [[ -n "${excluded[$aur]:-}" ]]; then
-                echo -e "Excluded from replacement (persistent):${blue} ${aur}${reset}"
+                echo -e "Excluded from replacement (persistent):${gray} ${aur}${reset}"
                 continue
             fi
 
@@ -1102,11 +1074,10 @@ replace_aur_with_repo() {
     done
 
     if ((${#valid_replace[@]} == 0)); then
-        echo -e "${orange}No AUR packages found in official repos (after exclusions).${cyan} Nothing to replace.${reset}"
+        echo -e "${green}No AUR packages found in official repos (after exclusions). Nothing to replace.${reset}"
         return 0
     fi
 
-    echo
     echo -e "${yellow}The following AUR packages are now in the official repos:${reset}"
     printf "%-30s %-30s\n" "AUR Package" "Repo Package"
     printf "%-30s %-30s\n" "-----------" "------------"
@@ -1117,8 +1088,7 @@ replace_aur_with_repo() {
         printf "%-30s %-30s\n" "$aur" "$base"
     done
 
-    echo
-    echo -ne "${cyan}Proceed with replacing them? (y)es or any other key to skip: ${reset}"
+    echo -ne "${yellow}Proceed with replacing them? (y)es or any other key to skip: ${reset}"
     read -r choice < /dev/tty
 
     if [[ "$choice" =~ ^[Yy]$ ]]; then
@@ -1127,14 +1097,14 @@ replace_aur_with_repo() {
             local aur="${entry%%|*}"
             local base="${entry##*|}"
 
-            echo -e "${cyan}Removing AUR package: $aur...${reset}"
+            echo -e "${cyan}Removing AUR package:${reset} ${orange}$aur${reset}"
             if ! run_command yay -Rns --noconfirm "$aur"; then
                 echo -e "${red}Failed to remove $aur. Skipping this package.${reset}"
                 ((failed_count++))
                 continue
             fi
 
-            echo -e "${cyan}Installing repo package: $base...${reset}"
+            echo -e "${cyan}Installing repo package:${reset} ${orange}$base${reset}"
             prompt_for_db_lock_resolution
             if ! run_command sudo pacman -S --noconfirm "$base"; then
                 echo -e "${red}Failed to install $base. Attempting to reinstall $aur...${reset}"
@@ -1150,22 +1120,20 @@ replace_aur_with_repo() {
             echo -e "${green}Replaced $aur with $base successfully.${reset}"
         done
 
-        echo
         if ((failed_count == 0)); then
             echo -e "${green}All replacements completed.${reset}"
         else
             echo -e "${yellow}Replacement pass completed with ${failed_count} package(s) left unchanged/restored.${reset}"
         fi
     else
-        echo
-        echo -e "${red}Replacement operation skipped by user.${reset}"
+        echo -e "${yellow}Replacement operation skipped by user.${reset}"
     fi
     return 0
 }
 
 # Helper function: replace_flatpaks_with_repo.
 replace_flatpaks_with_repo() {
-    echo -e "\n\n\n"
+    ui_gap
     echo -e "${cyan}Checking for Flatpak apps that also exist as Manjaro repo packages...${reset}"
 
     local exclude_file="$HOME/.flatpak_excluded_app"
@@ -1197,8 +1165,7 @@ replace_flatpaks_with_repo() {
     )
 
     if ((${#flatpak_rows[@]} == 0)); then
-        echo
-        echo -e "${orange}No Flatpaks detected.${green} Nothing to check.${reset}"
+        echo -e "${green}No Flatpaks detected. Nothing to check.${reset}"
         return 0
     fi
 
@@ -1248,8 +1215,7 @@ replace_flatpaks_with_repo() {
         fi
 
         {
-            echo
-            echo -e "${yellow}Fuzzy matches for '$base' (from Flatpak '$appid'):${reset}"
+                echo -e "${yellow}Fuzzy matches for '$base' (from Flatpak '$appid'):${reset}"
             local i=1
             for match in "${matches[@]}"; do
                 echo " [$i] $match"
@@ -1261,7 +1227,7 @@ replace_flatpaks_with_repo() {
 
         local choice
         while true; do
-            echo -ne "${cyan}Choose number / 0 / x: ${reset}" > /dev/tty
+            echo -ne "${yellow}Choose number / 0 / x: ${reset}" > /dev/tty
             read -r choice < /dev/tty
             if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 0 && choice < i)); then
                 break
@@ -1292,7 +1258,7 @@ replace_flatpaks_with_repo() {
             install="${row##*|}"
 
             if [[ -n "${excluded[$appid]:-}" ]]; then
-                echo -e "Excluded from replacement (persistent):${blue} ${appid}${reset}"
+                echo -e "Excluded from replacement (persistent):${gray} ${appid}${reset}"
                 continue
             fi
 
@@ -1321,11 +1287,10 @@ replace_flatpaks_with_repo() {
     done
 
     if ((${#valid_replace[@]} == 0)); then
-        echo -e "${orange}No Flatpaks found with matching Manjaro repo packages (after exclusions).${cyan} Nothing to replace.${reset}"
+        echo -e "${green}No Flatpaks found with matching Manjaro repo packages (after exclusions). Nothing to replace.${reset}"
         return 0
     fi
 
-    echo
     echo -e "${yellow}The following Flatpaks appear to exist as Manjaro repo packages:${reset}"
     printf "%-45s %-8s %-20s %-30s\n" "Flatpak AppID" "Scope" "Origin" "Repo Package"
     printf "%-45s %-8s %-20s %-30s\n" "-----------" "-----" "------" "------------"
@@ -1338,8 +1303,7 @@ replace_flatpaks_with_repo() {
         printf "%-45s %-8s %-20s %-30s\n" "$appid" "$install" "${origin:-NA}" "$repo_pkg"
     done
 
-    echo
-    echo -ne "${cyan}Proceed with replacing them? (y)es or any other key to skip: ${reset}"
+    echo -ne "${yellow}Proceed with replacing them? (y)es or any other key to skip: ${reset}"
     read -r choice < /dev/tty
 
     if [[ "$choice" =~ ^[Yy]$ ]]; then
@@ -1350,7 +1314,7 @@ replace_flatpaks_with_repo() {
             install="$(cut -d'|' -f3 <<< "$entry")"
             repo_pkg="$(cut -d'|' -f4- <<< "$entry")"
 
-            echo -e "${cyan}Removing Flatpak app: $appid...${reset}"
+            echo -e "${cyan}Removing Flatpak app:${reset} ${orange}$appid${reset}"
             if [[ "$install" == "user" ]]; then
                 if ! run_command flatpak uninstall -y --user "$appid"; then
                     ((failed_count++))
@@ -1363,7 +1327,7 @@ replace_flatpaks_with_repo() {
                 fi
             fi
 
-            echo -e "${cyan}Installing repo package: $repo_pkg...${reset}"
+            echo -e "${cyan}Installing repo package:${reset} ${orange}$repo_pkg${reset}"
             prompt_for_db_lock_resolution
             if ! run_command sudo pacman -S --noconfirm "$repo_pkg"; then
                 echo -e "${red}Failed to install $repo_pkg. Attempting to reinstall Flatpak $appid...${reset}"
@@ -1392,14 +1356,13 @@ replace_flatpaks_with_repo() {
             echo -e "${yellow}Flatpak replacement pass completed with ${failed_count} app(s) left unchanged/restored.${reset}"
         fi
     else
-        echo -e "${red}Replacement operation skipped by user.${reset}"
+        echo -e "${yellow}Replacement operation skipped by user.${reset}"
     fi
     return 0
 }
 
 # Orchestrate the full update flow across pacman, AUR, and Flatpak.
 perform_updates() {
-    echo
     prompt_for_db_lock_resolution
 
     # ---- Pacman repo update loop (hard gate) ----
@@ -1415,7 +1378,9 @@ perform_updates() {
         local log_start
         log_start=$(wc -l < "$pacman_log" 2> /dev/null || echo 0)
 
-        echo -e "\n\n\n${cyan}Running: sudo pacman -Syyu --noconfirm >&3 2>&4${reset}"
+        ui_gap
+
+        echo -e "${cyan}Running:${reset} ${orange}sudo pacman -Syyu --noconfirm >&3 2>&4${reset}"
         sudo pacman -Syyu --noconfirm >&3 2>&4
         local status=$?
         if ((status == 0)); then
@@ -1436,10 +1401,8 @@ perform_updates() {
 
         # ---- Failure classification ----
         if grep -qiE '(signature.*(could not be verified|invalid|unknown|revoked|failed)|invalid.*signature|failed to verify signature|keyring|gpgme|gpg:|public key|unknown trust|marginal trust|trust database|expired key|revoked key)' "$pacman_tmp_log"; then
-            echo
             echo -e "${red}PGP / signature error detected.${reset}"
-            echo
-            echo "Choose recovery action:"
+            echo -e "${yellow}Choose recovery action:${reset}"
             echo "  [r] Refresh keyring (non-destructive)"
             echo "  [n] Nuke keyring and rebuild"
             echo "  [e] Exit"
@@ -1468,9 +1431,8 @@ perform_updates() {
                     ;;
             esac
         else
-            echo
             echo -e "${red}Pacman failed (non-PGP error).${reset}"
-            echo "Choose action:"
+            echo -e "${yellow}Choose action:${reset}"
             echo "  [r] Retry"
             echo "  [e] Exit"
             read -rp "> " ans
@@ -1488,7 +1450,6 @@ perform_updates() {
     # ---- Repo package list (warning only) ----
     mkdir -p /tmp/manjaro
     if ! pacman -Slq | sort -u > /tmp/manjaro/repo_pkgs.txt; then
-        echo
         echo -e "${yellow}WARNING: Failed to generate repo package list.${reset}"
     fi
 
@@ -1504,16 +1465,15 @@ perform_updates() {
         if run_command yay -Syu --devel --noconfirm --cleanafter --editmenu=false --combinedupgrade; then
             break
         fi
-        echo
         echo -e "${red}Yay update failed.${reset}"
         while true; do
-            echo "Choose action:"
+            echo -e "${yellow}Choose action:${reset}"
             echo "  [r] Retry yay"
             echo "  [c] Continue without yay"
             read -rp "> " ans
             case "${ans,,}" in
                 r|c) break ;;
-                *) echo -e "${red}Invalid choice. Please answer r or c.${reset}" ;;
+                *) echo -e "${yellow}Invalid choice. Please answer r or c.${reset}" ;;
             esac
         done
         [[ "${ans,,}" == "r" ]] && continue
@@ -1544,14 +1504,14 @@ choose_provider() {
 
     local choice
     while true; do
-        echo -ne "${cyan}Choose provider for ${lib}: ${reset}" > /dev/tty
+        echo -ne "${yellow}Choose provider for ${lib}: ${reset}" > /dev/tty
         read -r choice < /dev/tty
 
         if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 0 && choice < i)); then
             break
         fi
 
-        echo -e "${red}Invalid choice.${reset}" > /dev/tty
+        echo -e "${yellow}Invalid choice.${reset}" > /dev/tty
     done
 
     ((choice == 0)) && return 1
@@ -1566,7 +1526,8 @@ choose_provider() {
 declare -A REBUILD_ATTEMPTED=()
 
 rebuild_aur_if_needed() {
-    echo -e "\n\n\n${cyan}Checking for packages that need rebuild (rebuild-detector)...${reset}"
+    ui_gap
+    echo -e "${cyan}Checking for packages that need rebuild (rebuild-detector)...${reset}"
 
     local -a need_rebuild=()
     mapfile -t need_rebuild < <(
@@ -1596,7 +1557,7 @@ rebuild_aur_if_needed() {
         return 0
     fi
 
-    echo -e "${orange}Candidates:${reset} ${candidates[*]}"
+    echo -e "${gray}Candidates:${reset} ${orange}${candidates[*]}${reset}"
 
     local -a to_rebuild=()
     local -a prebuilt_skipped=()
@@ -1604,16 +1565,16 @@ rebuild_aur_if_needed() {
     local pkg
 
     for pkg in "${candidates[@]}"; do
-        echo -e "\n${cyan}Analyzing:${reset} ${pkg}"
+        echo -e "${cyan}Analyzing:${reset} ${orange}${pkg}${reset}"
 
         # A -bin package contains upstream/prebuilt ELF objects. Re-running its
         # PKGBUILD only repackages the same binaries; it cannot relink them against
         # current system libraries. Also, never install an unrelated package merely
         # because pacman/yay -F says it owns the missing SONAME.
-        if [[ "$pkg" == *-bin ]]; then
+        if [[ "$pkg" == *-bin || "$pkg" == "viber" ]]; then
             prebuilt_skipped+=("$pkg")
             echo -e "${yellow}Prebuilt -bin package flagged by rebuild-detector.${reset}"
-            echo -e "${blue}Automatic rebuild/provider installation skipped; wait for an upstream/AUR package update.${reset}"
+            echo -e "${gray}Automatic rebuild/provider installation skipped; wait for an upstream/AUR package update.${reset}"
             continue
         fi
 
@@ -1630,7 +1591,7 @@ rebuild_aur_if_needed() {
     done
 
     if ((${#prebuilt_skipped[@]} > 0)); then
-        echo -e "\n${yellow}Prebuilt rebuild-detector warnings:${reset} ${prebuilt_skipped[*]}"
+        echo -e "${yellow}Prebuilt rebuild-detector warnings:${reset} ${orange}${prebuilt_skipped[*]}${reset}"
     fi
 
     if ((${#already_attempted[@]} > 0)); then
@@ -1642,7 +1603,7 @@ rebuild_aur_if_needed() {
         return 0
     fi
 
-    echo -e "\n${orange}Rebuilding:${reset} ${to_rebuild[*]}"
+    echo -e "${cyan}Rebuilding:${reset} ${orange}${to_rebuild[*]}${reset}"
 
     # Mark before invoking yay so the post-Topgrade pass cannot immediately
     # repeat a failed or ineffective rebuild. A new script run gets a fresh state.
@@ -1716,30 +1677,25 @@ rebuild_aur_if_needed || echo -e "${yellow}Rebuild skipped/failed.${reset}"
 
 ((++current_step))
 show_progress $current_step $total_steps
-echo -e "\n\n\n\n${purple}$(printf '%*s' 43 '' | tr ' ' '-') Extensions-Flatpaks updates $(printf '%*s' 43 '' | tr ' ' '-')${reset}"
+ui_gap
+echo -e "${purple}$(printf '%*s' 43 '' | tr ' ' '-') Extensions-Flatpaks updates $(printf '%*s' 43 '' | tr ' ' '-')${reset}"
 
 # Extensions updates
 if ! run_command gext update -y; then
-    echo
     echo -e "${red}User extensions updates failed, continuing...${reset}"
 fi
 if ! replace_flatpaks_with_repo; then
     echo -e "${red}Flatpak-to-repo replacement rollback failed. Exiting.${reset}"
     exit 1
 fi
-if ! run_command sudo flatpak update -y; then
-    echo
-    echo -e "${red}Flatpak update (sudo) failed, continuing...${reset}"
-fi
 if ! run_command flatpak update -y; then
-    echo
-    echo -e "${red}Flatpak update (user) failed, continuing...${reset}"
+    echo -e "${red}Flatpak update failed, continuing...${reset}"
 fi
 
 
-echo -e "\n\n\n"
+ui_gap
 
-echo -e "${cyan}Running: topgrade${reset}"
+echo -e "${cyan}Running:${reset} ${orange}topgrade${reset}"
 
 if command -v topgrade >/dev/null; then
     # 1. Force refresh firmware DB
@@ -1761,21 +1717,29 @@ if ((topgrade_status != 0)); then
     echo -e "${yellow}Topgrade reported errors, continuing...${reset}"
 fi
 
-    echo
 
     # 3. Firmware interactive (μόνο αν υπάρχουν updates)
-    fw_updates=$(sudo fwupdmgr get-updates 2>/dev/null)
+    # fwupdmgr human-readable output is not stable for parsing. Exit status 2 means
+    # the command completed successfully but there were no actions/updates.
+    fwupd_json="/tmp/manjaro/fwupd-updates.json"
+    sudo fwupdmgr get-updates --json > "$fwupd_json" 2>/dev/null
+    fwupd_status=$?
 
-    if echo "$fw_updates" | grep -q "Devices with no available firmware updates"; then
-        echo -e "${green}No firmware updates available${reset}"
-    else
-        echo -e "${cyan}Running: firmware updates${reset}"
-        echo "$fw_updates"
-        sudo fwupdmgr update
-    fi
-
-    echo
-    echo -e "${cyan}Post-Topgrade consistency check...${reset}"
+    case "$fwupd_status" in
+        0)
+            ui_gap
+            echo -e "${cyan}Running:${reset} ${orange}firmware updates${reset}"
+            sudo fwupdmgr update
+            ;;
+        2)
+            ui_gap
+            echo -e "${green}No firmware updates available.${reset}"
+            ;;
+        *)
+            ui_gap
+            echo -e "${yellow}Could not reliably check firmware updates (fwupdmgr exit ${orange}${fwupd_status}${yellow}); continuing...${reset}"
+            ;;
+    esac
 
     if ! rebuild_aur_if_needed; then
         echo -e "${yellow}Post-Topgrade rebuild check failed, continuing...${reset}"
@@ -1787,8 +1751,9 @@ fi
 
 ((++current_step))
 show_progress $current_step $total_steps
-echo -e "\n\n\n\n${purple}$(printf '%*s' 49 '' | tr ' ' '-') Cleanup-Repairs $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
-echo -e "\n\n\n"
+ui_gap
+echo -e "${purple}$(printf '%*s' 49 '' | tr ' ' '-') Cleanup-Repairs $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
+ui_gap
 
 # Pacman  orphaned packages
 echo -e "${cyan}Checking for orphaned packages...${reset}"
@@ -1796,103 +1761,75 @@ mapfile -t orphaned_packages < <(sudo pacman -Qtdq)
 if [ ${#orphaned_packages[@]} -ne 0 ]; then
     prompt_for_db_lock_resolution
     if sudo pacman -Rns --noconfirm "${orphaned_packages[@]}"; then
-        echo
         echo -e "${green}Orphaned packages removed.${reset}"
     else
-        echo
         echo -e "${red}Failed to remove orphaned packages, continuing...${reset}"
     fi
 else
-    echo
-    echo -e "${cyan}No orphaned packages found.${reset}"
+    echo -e "${green}No orphaned packages found.${reset}"
 fi
 prompt_for_db_lock_resolution
 if ! run_command bash -c "yes | sudo pacman -Scc"; then
-    echo
     echo -e "${red}Failed to clean package cache with pacman -Scc, trying manual cache deletion...${reset}"
     run_command sudo rm -rf /var/cache/pacman/pkg/*
 fi
 
 # Flatpak cleanup
 if ! run_command flatpak uninstall --unused -y; then
-    echo
     echo -e "${red}Flatpak clean orphaned components failed, continuing...${reset}"
 fi
-echo -e "\n\n\n"
-echo -e "${cyan}Running: flatpak uninstall --delete-data -y${reset}\n"
+ui_gap
+echo -e "${cyan}Running:${reset} ${orange}flatpak uninstall --delete-data -y${reset}"
 flatpak uninstall --delete-data -y
 status=$?
 if ((status == 0)); then
     echo -e "${green}Command 'flatpak uninstall --delete-data -y' completed successfully.${reset}"
 else
-    echo
     echo -e "${red}Error: Command 'flatpak uninstall --delete-data -y' failed with exit code ${status}${reset}"
-    echo
     echo -e "${red}Flatpak unowned app data cleanup failed, continuing...${reset}"
 fi
-echo -e "\n\n\n"
-echo -e "${cyan}Checking for leftover Flatpak app data...${reset}"
-mapfile -t leftover_apps < <(comm -23 <(ls ~/.var/app | sort) <(flatpak list --app --columns=application | sort))
-if [ ${#leftover_apps[@]} -ne 0 ]; then
-    if rm -rf -- "${leftover_apps[@]/#/$HOME/.var/app/}"; then
-        echo
-        echo -e "${green}Leftover Flatpak app data deleted.${reset}"
-    else
-        echo
-        echo -e "${red}Failed to remove some leftover Flatpak app data, continuing...${reset}"
-    fi
-else
-    echo
-    echo -e "${cyan}No leftover Flatpak app data found.${reset}"
-fi
-echo -e "\n\n\n"
-echo -e "${cyan}Checking Flatpak exports (user) for broken symlinks...${reset}"
+
+
+ui_gap
+echo -e "${cyan}Checking Flatpak exports for broken symlinks...${reset}"
+
 if [[ -d "$HOME/.local/share/flatpak/exports" ]]; then
     mapfile -t broken_user < <(find "$HOME/.local/share/flatpak/exports" -xtype l 2> /dev/null)
     if ((${#broken_user[@]} > 0)); then
-        echo
-        echo -e "${yellow}Broken user export links found:${reset}"
-        printf '%s\n' "${broken_user[@]}"
+        echo -e "${gray}User:${reset} ${yellow}${#broken_user[@]} broken export link(s) found:${reset}"
+        printf '  %s\n' "${broken_user[@]}"
         if find "$HOME/.local/share/flatpak/exports" -xtype l -delete 2> /dev/null; then
-            echo
-            echo -e "${green}Removed ${#broken_user[@]} broken Flatpak export links (user).${reset}"
+            echo -e "${gray}User:${reset} ${green}Removed ${#broken_user[@]} broken export link(s).${reset}"
         else
-            echo
-            echo -e "${red}Failed to remove some broken Flatpak export links (user), continuing...${reset}"
+            echo -e "${gray}User:${reset} ${red}Failed to remove some broken export links, continuing...${reset}"
         fi
     else
-        echo
-        echo -e "${cyan}No broken Flatpak export links (user) found.${reset}"
+        echo -e "${gray}User:${reset} ${green}No broken Flatpak export links found.${reset}"
     fi
 else
-    echo
-    echo -e "${cyan}No Flatpak exports directory (user) found.${reset}"
+    echo -e "${gray}User:${reset} ${green}No Flatpak exports directory found.${reset}"
 fi
-echo -e "\n\n\n"
-echo -e "${cyan}Checking Flatpak exports (system) for broken symlinks...${reset}"
+
 if sudo test -d /var/lib/flatpak/exports; then
     mapfile -t broken_sys < <(sudo find /var/lib/flatpak/exports -xtype l 2> /dev/null)
     if ((${#broken_sys[@]} > 0)); then
-        echo
-        echo -e "${yellow}Broken system export links found:${reset}"
-        printf '%s\n' "${broken_sys[@]}"
+        echo -e "${gray}System:${reset} ${yellow}${#broken_sys[@]} broken export link(s) found:${reset}"
+        printf '  %s\n' "${broken_sys[@]}"
         if sudo find /var/lib/flatpak/exports -xtype l -delete 2> /dev/null; then
-            echo
-            echo -e "${green}Removed ${#broken_sys[@]} broken Flatpak export links (system).${reset}"
+            echo -e "${gray}System:${reset} ${green}Removed ${#broken_sys[@]} broken export link(s).${reset}"
         else
-            echo
-            echo -e "${red}Failed to remove some broken Flatpak export links (system), continuing...${reset}"
+            echo -e "${gray}System:${reset} ${red}Failed to remove some broken export links, continuing...${reset}"
         fi
     else
-        echo
-        echo -e "${cyan}No broken Flatpak export links (system) found.${reset}"
+        echo -e "${gray}System:${reset} ${green}No broken Flatpak export links found.${reset}"
     fi
 else
-    echo
-    echo -e "${cyan}No Flatpak exports directory (system) found.${reset}"
+    echo -e "${gray}System:${reset} ${green}No Flatpak exports directory found.${reset}"
 fi
-echo -e "\n\n\n"
-echo -e "${cyan}Checking for orphaned Flatpak overrides (user)...${reset}"
+
+ui_gap
+echo -e "${cyan}Checking for orphaned Flatpak overrides...${reset}"
+
 if [[ -d "$HOME/.local/share/flatpak/overrides" ]]; then
     mapfile -t orphan_overrides_user < <(
         find "$HOME/.local/share/flatpak/overrides" -maxdepth 1 -type f -printf '%f\n' 2> /dev/null \
@@ -1901,26 +1838,24 @@ if [[ -d "$HOME/.local/share/flatpak/overrides" ]]; then
             done
     )
     if ((${#orphan_overrides_user[@]} > 0)); then
-        echo
-        echo -e "${yellow}Orphaned user overrides:${reset}"
-        printf '%s\n' "${orphan_overrides_user[@]}"
-        if ! run_command bash -c "rm -f -- $(printf '%q ' "${orphan_overrides_user[@]/#/$HOME/.local/share/flatpak/overrides/}")"; then
-            echo
-            echo -e "${red}Failed to remove some user overrides, continuing...${reset}"
+        echo -e "${gray}User:${reset} ${yellow}${#orphan_overrides_user[@]} orphaned override(s) found:${reset}"
+        printf '  %s\n' "${orphan_overrides_user[@]}"
+        user_override_paths=()
+        for appid in "${orphan_overrides_user[@]}"; do
+            user_override_paths+=("$HOME/.local/share/flatpak/overrides/$appid")
+        done
+        if rm -f -- "${user_override_paths[@]}"; then
+            echo -e "${gray}User:${reset} ${green}Orphaned overrides removed.${reset}"
         else
-            echo
-            echo -e "${green}Orphaned user overrides removed.${reset}"
+            echo -e "${gray}User:${reset} ${red}Failed to remove some orphaned overrides, continuing...${reset}"
         fi
     else
-        echo
-        echo -e "${cyan}No orphaned user overrides found.${reset}"
+        echo -e "${gray}User:${reset} ${green}No orphaned Flatpak overrides found.${reset}"
     fi
 else
-    echo
-    echo -e "${cyan}No user overrides directory found.${reset}"
+    echo -e "${gray}User:${reset} ${green}No Flatpak overrides directory found.${reset}"
 fi
-echo -e "\n\n\n"
-echo -e "${cyan}Checking for orphaned Flatpak overrides (system)...${reset}"
+
 if [[ -d "/var/lib/flatpak/overrides" ]]; then
     mapfile -t orphan_overrides_sys < <(
         sudo find /var/lib/flatpak/overrides -maxdepth 1 -type f -printf '%f\n' 2> /dev/null \
@@ -1929,27 +1864,26 @@ if [[ -d "/var/lib/flatpak/overrides" ]]; then
             done
     )
     if ((${#orphan_overrides_sys[@]} > 0)); then
-        echo
-        echo -e "${yellow}Orphaned system overrides:${reset}"
-        printf '%s\n' "${orphan_overrides_sys[@]}"
-        if ! run_command bash -c "sudo rm -f -- $(printf '%q ' "${orphan_overrides_sys[@]/#//var/lib/flatpak/overrides/}")"; then
-            echo
-            echo -e "${red}Failed to remove some system overrides, continuing...${reset}"
+        echo -e "${gray}System:${reset} ${yellow}${#orphan_overrides_sys[@]} orphaned override(s) found:${reset}"
+        printf '  %s\n' "${orphan_overrides_sys[@]}"
+        system_override_paths=()
+        for appid in "${orphan_overrides_sys[@]}"; do
+            system_override_paths+=("/var/lib/flatpak/overrides/$appid")
+        done
+        if sudo rm -f -- "${system_override_paths[@]}"; then
+            echo -e "${gray}System:${reset} ${green}Orphaned overrides removed.${reset}"
         else
-            echo
-            echo -e "${green}Orphaned system overrides removed.${reset}"
+            echo -e "${gray}System:${reset} ${red}Failed to remove some orphaned overrides, continuing...${reset}"
         fi
     else
-        echo
-        echo -e "${cyan}No orphaned system overrides found.${reset}"
+        echo -e "${gray}System:${reset} ${green}No orphaned Flatpak overrides found.${reset}"
     fi
 else
-    echo
-    echo -e "${cyan}No system overrides directory found.${reset}"
+    echo -e "${gray}System:${reset} ${green}No Flatpak overrides directory found.${reset}"
 fi
-echo -e "\n\n\n"
+
+ui_gap
 echo -e "${cyan}Checking Flatpak remotes for unused entries...${reset}"
-echo
 
 # Helper function: cleanup_flatpak_remotes.
 cleanup_flatpak_remotes() {
@@ -1965,7 +1899,7 @@ cleanup_flatpak_remotes() {
     mapfile -t all_remotes < <("${list_cmd[@]}" remote-list --columns=name 2> /dev/null | sort -u)
     mapfile -t used_origins < <("${list_cmd[@]}" list --app --columns=origin 2> /dev/null | sort -u)
     if ((${#all_remotes[@]} == 0)); then
-        echo -e "${cyan}No ${scope} Flatpak remotes found.${reset}"
+        echo -e "${green}No ${scope} Flatpak remotes found.${reset}"
         return 0
     fi
     declare -A used=()
@@ -1980,18 +1914,15 @@ cleanup_flatpak_remotes() {
         fi
     done
     if ((${#unused[@]} == 0)); then
-        echo -e "${cyan}No unused ${scope} Flatpak remotes detected.${reset}"
+        echo -e "${green}No unused ${scope} Flatpak remotes detected.${reset}"
         return 0
     fi
-    echo
     echo -e "${yellow}Unused ${scope} Flatpak remotes:${reset}"
     printf '%s\n' "${unused[@]}"
-    echo
     echo -ne "${yellow}Remove these remotes? (y)es or any other key to skip: ${reset}"
     read -r ans
-    echo
     if [[ "${ans,,}" != "y" ]]; then
-        echo -e "${cyan}Skipping ${scope} remotes cleanup.${reset}"
+        echo -e "${yellow}Skipping ${scope} remotes cleanup.${reset}"
         return 0
     fi
     for r in "${unused[@]}"; do
@@ -2003,9 +1934,8 @@ cleanup_flatpak_remotes() {
     echo -e "${green}${scope} remotes cleanup done.${reset}"
 }
 cleanup_flatpak_remotes user
-echo
 cleanup_flatpak_remotes system
-echo -e "\n\n\n"
+ui_gap
 
 # Cleaning unwanted Manjaro Gnome extensions
 echo -e "${cyan}Checking for unwanted Manjaro Gnome extensions...${reset}"
@@ -2022,19 +1952,23 @@ mapfile -t unwanted_exts < <(
 )
 
 if [[ ${#unwanted_exts[@]} -eq 0 ]]; then
-    echo
-    echo -e "${cyan}No unwanted system Gnome extensions found.${reset}"
+    echo -e "${green}No unwanted system Gnome extensions found.${reset}"
 else
-    if sudo rm -rf "${unwanted_exts[@]}"; then
-        echo
-        echo -e "${green}Unwanted system Gnome extensions deleted.${reset}"
+    echo -e "${yellow}Additional system GNOME extensions found:${reset}"
+    printf '  %s\n' "${unwanted_exts[@]}"
+    echo -ne "${yellow}Delete these system GNOME extensions? (y)es or any other key to keep: ${reset}"
+    read -r delete_system_exts
+    if [[ "${delete_system_exts,,}" == "y" || "${delete_system_exts,,}" == "yes" ]]; then
+        if sudo rm -rf -- "${unwanted_exts[@]}"; then
+            echo -e "${green}Unwanted system GNOME extensions deleted.${reset}"
+        else
+            echo -e "${red}Failed to delete unwanted system GNOME extensions, continuing...${reset}"
+        fi
     else
-        echo
-        echo -e "${red}Failed to delete unwanted system Gnome extensions, continuing...${reset}"
+        echo -e "${yellow}System GNOME extensions kept by user choice.${reset}"
     fi
 fi
 
-echo
 
 # Restore custom Pamac tray icons after package/extension updates.
 patch_pamac_tray_icons() {
@@ -2043,8 +1977,8 @@ patch_pamac_tray_icons() {
     local update_icon="$icon_dir/pamac-tray-update.svg"
     local no_update_icon="$icon_dir/pamac-tray-no-update.svg"
 
-    echo -e "\n${cyan}Checking Pamac tray icon patch...${reset}"
-    echo
+    ui_gap
+    echo -e "${cyan}Checking Pamac tray icon patch...${reset}"
     if [[ ! -f "$ext" ]]; then
         echo -e "${yellow}Pamac Updates extension not found, skipping.${reset}"
         return 0
@@ -2058,7 +1992,7 @@ patch_pamac_tray_icons() {
     # Already patched.
     if grep -qF "$update_icon" "$ext" &&
        grep -qF "$no_update_icon" "$ext"; then
-        echo -e "${cyan}Pamac tray icon patch already applied.${reset}"
+        echo -e "${green}Pamac tray icon patch already applied.${reset}"
         return 0
     fi
 
@@ -2081,7 +2015,7 @@ patch_pamac_tray_icons() {
 
     local backup="${ext}.pamac-original"
 
-    echo -e "${green}Applying Pamac tray icon patch (Pamac extension v${version})...${reset}"
+    echo -e "${cyan}Applying Pamac tray icon patch:${reset} ${orange}v${version}${reset}"
 
     # Remove all previous backups before creating the new one.
     if ! run_command sudo rm -f \
@@ -2155,11 +2089,10 @@ PY
 
 patch_pamac_tray_icons
 
-echo -e "\n\n\n"
+ui_gap
 
 # Cleaning thumbnails, screenshots, downloads, and trash
 echo -e "${cyan}Checking thumbnails, screenshots, downloads, and trash...${reset}"
-echo
 TARGETS=(
     "$HOME/.cache/thumbnails"
     "$HOME/Screenshots"
@@ -2173,19 +2106,19 @@ for DIR in "${TARGETS[@]}"; do
     if [ -d "$DIR" ]; then
         if find "$DIR" -mindepth 1 -print -quit 2> /dev/null | read -r _; then
             if find "$DIR" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2> /dev/null; then
-                echo -e "${green}Cleaned: $DIR${reset}"
+                echo -e "${green}Cleaned:${reset} ${orange}$DIR${reset}"
             else
-                echo -e "${red}Failed to clean: $DIR${reset}"
+                echo -e "${red}Failed to clean:${reset} ${orange}$DIR${reset}"
             fi
         else
-            echo -e "${cyan}Nothing to clean in: $DIR${reset}"
+            echo -e "${green}Nothing to clean in:${reset} $DIR"
         fi
     else
-        echo -e "${yellow}Directory not found: $DIR${reset}"
+        echo -e "${yellow}Directory not found:${reset} ${orange}$DIR${reset}"
     fi
 done
-echo -e "\n\n\n"
-echo -e "${cyan}Checking orphaned app configs...${reset}\n"
+ui_gap
+echo -e "${cyan}Checking orphaned app configs...${reset}"
 
 # Clean Home folder leftovers
 normalize_key() { tr '[:upper:]' '[:lower:]' <<< "$1" | sed 's/[^a-z0-9]//g'; }
@@ -2218,7 +2151,7 @@ while IFS= read -r appid; do
     [[ -n "$k_last" ]] && INSTALLED_SET["$k_last"]=1
 done < <(flatpak list --app --columns=application 2> /dev/null || true)
 SCAN_DIRS=("$HOME/.config" "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state")
-KEEP_BASENAMES=("Trash" "dconf" "gtk-3.0" "gtk-4.0" "fontconfig" "pulse" "pipewire")
+KEEP_BASENAMES=("Trash" "dconf" "gtk-3.0" "gtk-4.0" "fontconfig" "pulse" "pipewire" "codex-runtimes" "ccache" "mesa_shader_cache" "go-build" "pip" "flatpak" "yay")
 
 # Helper function: is_kept_basename.
 is_kept_basename() {
@@ -2261,60 +2194,143 @@ outfile=$(mktemp -p /tmp/manjaro orphaned_home_apps.XXXXXX.txt 2> /dev/null || e
 printf "%s\n" "${CANDIDATES[@]}" > "$outfile"
 DELETED_ANY=false
 if ((${#CANDIDATES[@]} == 0)); then
-    echo -e "${cyan}No orphaned app configs detected.${reset}"
+    echo -e "${green}No orphaned app configs detected.${reset}"
 else
-    echo -e "${orange}Probable orphaned app directories found (${#CANDIDATES[@]}).${reset}"
-    echo -e "${blue}Saved list:${reset} $outfile"
-    echo -e "${blue}Exclude list:${reset} $EXCLUDE_FILE\n"
+    echo -e "${yellow}Probable orphaned app directories found: ${orange}${#CANDIDATES[@]}${reset}"
+    echo -e "${gray}Saved list:${reset} ${orange}$outfile${reset}"
+    echo -e "${gray}Exclude list:${reset} ${orange}$EXCLUDE_FILE${reset}"
     for candidate in "${CANDIDATES[@]}"; do
         [[ -d "$candidate" ]] || continue
         cand_real=$(realpath -e -- "$candidate" 2> /dev/null || printf '%s' "$candidate")
         case "$cand_real" in
             "$HOME/.config/"* | "$HOME/.cache/"* | "$HOME/.local/share/"* | "$HOME/.local/state/"*) ;;
             *)
-                echo -e "${red}Refusing to touch outside scan roots:${reset} $cand_real\n"
+                echo -e "${red}Refusing to touch outside scan roots:${reset} ${orange}$cand_real${reset}"
                 continue
                 ;;
         esac
         echo -e "$cand_real"
         echo -ne "${yellow}(e)xclude forever  (d)elete permanently  (s)kip: ${reset}"
         read -r action
-        echo
         case "${action,,}" in
             e | "")
                 exclude_path "$cand_real"
-                echo -e "${green}Excluded:${reset} $cand_real"
+                echo -e "${green}Excluded:${reset} ${orange}$cand_real${reset}"
                 ;;
             d)
                 if rm -rf -- "$cand_real"; then
-                    echo -e "${green}Deleted:${reset} $cand_real"
+                    echo -e "${green}Deleted:${reset} ${orange}$cand_real${reset}"
                     DELETED_ANY=true
                 else
-                    echo -e "${red}Failed to delete:${reset} $cand_real"
+                    echo -e "${red}Failed to delete:${reset} ${orange}$cand_real${reset}"
                 fi
                 ;;
             *)
-                echo -e "${cyan}Skipped:${reset} $cand_real"
+                echo -e "${yellow}Skipped:${reset} ${orange}$cand_real${reset}"
                 ;;
         esac
-        echo
     done
 fi
 if $DELETED_ANY; then
     echo -e "${green}Orphaned app configs cleaned.${reset}"
 fi
 
+# Targeted cleanup inside protected ~/.cache
+ui_gap
+echo -e "${cyan}Cleaning safe user caches...${reset}"
+
+CACHE_ROOT="$HOME/.cache"
+
+# Count only persistent data on the same filesystem.
+# This excludes tmpfs mounts such as browser/Codex caches.
+cache_before="$(du -sbx "$CACHE_ROOT" 2>/dev/null | awk '{print $1}')"
+cache_before="${cache_before:-0}"
+
+# Safe, fully rebuildable caches.
+safe_cache_dirs=(
+    "$CACHE_ROOT/pip"
+    "$CACHE_ROOT/go-build"
+)
+
+for dir in "${safe_cache_dirs[@]}"; do
+    if [[ -d "$dir" ]]; then
+        if rm -rf -- "$dir"; then
+            echo -e "${green}Cleaned:${reset} ${orange}$dir${reset}"
+        else
+            echo -e "${red}Failed to clean:${reset} ${orange}$dir${reset}"
+        fi
+    fi
+done
+
+# Remove abandoned Codex runtime-install staging directories.
+# NEVER touches codex-primary-runtime.
+#
+# Safety rule:
+# delete only when NOTHING anywhere inside the staging directory
+# has been modified during the last 24 hours.
+CODEX_RUNTIME_ROOT="$CACHE_ROOT/codex-runtimes"
+
+if [[ -d "$CODEX_RUNTIME_ROOT" ]]; then
+    while IFS= read -r -d '' dir; do
+        if find "$dir" -xdev -mmin -1440 -print -quit 2>/dev/null |
+            grep -q .; then
+            echo -e "${yellow}Keeping recent Codex staging:${reset} ${orange}$dir${reset}"
+            continue
+        fi
+
+        echo -e "${cyan}Removing abandoned Codex staging:${reset} ${orange}$dir${reset}"
+
+        if rm -rf -- "$dir"; then
+            echo -e "${green}Removed:${reset} ${orange}$dir${reset}"
+        else
+            echo -e "${red}Failed to remove:${reset} ${orange}$dir${reset}"
+        fi
+
+    done < <(
+        find "$CODEX_RUNTIME_ROOT" \
+            -mindepth 1 -maxdepth 1 \
+            -type d \
+            -name 'codex-runtime-install-*' \
+            -print0 2>/dev/null
+    )
+fi
+
+cache_after="$(du -sbx "$CACHE_ROOT" 2>/dev/null | awk '{print $1}')"
+cache_after="${cache_after:-0}"
+
+cache_freed=$((cache_before - cache_after))
+((cache_freed < 0)) && cache_freed=0
+
+cache_freed_human="$(
+    awk -v b="$cache_freed" '
+        BEGIN {
+            if (b >= 1073741824)
+                printf "%.2f GiB", b / 1073741824;
+            else if (b >= 1048576)
+                printf "%.1f MiB", b / 1048576;
+            else if (b >= 1024)
+                printf "%.1f KiB", b / 1024;
+            else
+                printf "%d B", b;
+        }
+    '
+)"
+
+echo -e "${green}Safe user cache cleanup complete:${reset} ${orange}${cache_freed_human}${reset} freed"
+
 # Clean yay package cache
 if ! run_command bash -c "yes | yay -Scc"; then
-    echo
     echo -e "${red}Failed to clean package cache with yay -Scc, trying manual cache deletion...${reset}"
     run_command rm -rf "$HOME/.cache/yay/"*
 fi
 
+
+
 ((++current_step))
 show_progress $current_step $total_steps
-echo -e "\n\n\n\n${purple}$(printf '%*s' 44 '' | tr ' ' '-') .Pacsave .Pacnew handling $(printf '%*s' 44 '' | tr ' ' '-')${reset}"
-echo -e "\n\n\n"
+ui_gap
+echo -e "${purple}$(printf '%*s' 44 '' | tr ' ' '-') .Pacsave .Pacnew handling $(printf '%*s' 44 '' | tr ' ' '-')${reset}"
+ui_gap
 
 # Unified Pacnew/Pacsave/config-backup handling.
 # Scan once, stay on the root filesystem, and apply no age limit.
@@ -2346,19 +2362,15 @@ done
 echo -e "${cyan}Checking .pacnew/.pacsave and config backup files...${reset}"
 
 if ((${#pac_files[@]} == 0)); then
-    echo -e "${cyan}No .pacnew or .pacsave found.${reset}"
+    echo -e "${green}No .pacnew or .pacsave found.${reset}"
 else
-    echo
-    echo -e "${red}Found ${#pac_files[@]} .pacnew/.pacsave file(s):${reset}"
+    echo -e "${yellow}Found ${#pac_files[@]} .pacnew/.pacsave file(s):${reset}"
     printf '%s\n' "${pac_files[@]}"
-    echo
     echo -ne "${yellow}Deal with .pacsave/.pacnew? (n)o or any other key: ${reset}"
     read -r choice
     if [[ ! "$choice" =~ ^[Nn]$ ]]; then
-        echo
         echo -ne "${yellow}Press Enter to review...${reset}"
         read -r
-        echo
         rm -rf ~/meld-temp
         if ! mkdir -p ~/meld-temp || ! chmod 700 ~/meld-temp; then
             echo -e "${red}Failed to prepare ~/meld-temp. Skipping .pacnew/.pacsave handling.${reset}"
@@ -2381,7 +2393,7 @@ else
                 if [[ -f "$match" && "$match" != "$pac_file" ]]; then
                     siblings["$pac_file"]="$match"
                     backup="${match}.backup-$(date +%Y%m%d-%H%M%S)"
-                    echo -e "${cyan}Backing up sibling:${reset} $match -> $backup"
+                    echo -e "${cyan}Backing up sibling:${reset} ${orange}$match${reset} -> ${orange}$backup${reset}"
                     if ! sudo cp -a "$match" "$backup"; then
                         echo -e "${red}Failed to back up $match. No files will be synchronized.${reset}"
                         staging_failed=true
@@ -2427,38 +2439,31 @@ else
                     temp_file=~/meld-temp"${pac_file}"
                     sibling="${siblings[$pac_file]}"
                     sibling_temp=~/meld-temp"${sibling}"
-                    echo
-                    echo -e "${cyan}Processing:${reset} $temp_file"
-                    echo
+                    echo -e "${cyan}Processing:${reset} ${orange}$temp_file${reset}"
                     if [[ -n "$sibling" && -f "$sibling_temp" ]]; then
-                        echo -e "${cyan}Launching meld for:$reset\n$temp_file\n$sibling_temp"
+                        echo -e "${cyan}Launching meld for:${reset} ${orange}$temp_file${reset} ${gray}<->${reset} ${orange}$sibling_temp${reset}"
                         meld "$sibling_temp" "$temp_file"
                         processed["$pac_file"]=1
                         processed["$sibling"]=1
                     else
-                        echo -e "${cyan}Opening in gnome-text-editor:$reset $temp_file"
+                        echo -e "${cyan}Opening in gnome-text-editor:${reset} ${orange}$temp_file${reset}"
                         gnome-text-editor "$temp_file" &> /dev/null
                         processed["$pac_file"]=1
                     fi
 
-                    echo
-                    echo -ne "${red}Delete $temp_file? (y)es or any other key: ${reset}"
+                    echo -ne "${yellow}Delete $temp_file? (y)es or any other key: ${reset}"
                     read -r del
-                    echo
                     if [[ "$del" =~ ^[Yy]$ ]]; then
                         delete_requested["$pac_file"]=1
                         rm -v -- "$temp_file"
                     fi
 
-                    echo
                     echo -ne "${yellow}Press Enter to continue to next file...${reset}"
                     read -r
-                    echo
                 done
 
                 echo -ne "${yellow}Finalize all changes to files? (y)es or any key to continue with the script: ${reset}"
                 read -r sync
-                echo
                 if [[ "${sync,,}" == "y" ]]; then
                     for pac_file in "${pac_files[@]}"; do
                         [[ -n "${staged_pac[$pac_file]:-}" ]] || continue
@@ -2466,13 +2471,13 @@ else
                         temp_file=~/meld-temp"${pac_file}"
                         if [[ -f "$temp_file" ]]; then
                             if ! cmp -s "$temp_file" "$original_file"; then
-                                echo -e "${cyan}Copying back: $temp_file → $original_file${reset}"
+                                echo -e "${cyan}Copying back:${reset} ${orange}$temp_file${reset} -> ${orange}$original_file${reset}"
                                 sudo cp -a "$temp_file" "$original_file"
                             else
-                                echo -e "${cyan}Unchanged:${reset} $original_file"
+                                echo -e "${yellow}Unchanged:${reset} $original_file"
                             fi
                         elif [[ -n "${delete_requested[$pac_file]:-}" ]]; then
-                            echo -e "${red}Removing: $original_file${reset}"
+                            echo -e "${cyan}Removing:${reset} ${orange}$original_file${reset}"
                             sudo rm -f "$original_file"
                         else
                             echo -e "${red}Safety: staged file missing without explicit delete; leaving $original_file untouched.${reset}"
@@ -2489,68 +2494,58 @@ else
                             sibling_temp=~/meld-temp"${sibling}"
                             if [[ -f "$sibling_temp" ]]; then
                                 if ! cmp -s "$sibling_temp" "$sibling"; then
-                                    echo
-                                    echo -e "${cyan}Copying back: $sibling_temp → $sibling${reset}"
+                                    echo -e "${cyan}Copying back:${reset} ${orange}$sibling_temp${reset} -> ${orange}$sibling${reset}"
                                     sudo cp -a "$sibling_temp" "$sibling"
                                     ((updated_count++))
                                 else
-                                    echo
                                     echo -e "${yellow}Unchanged:${reset} $sibling"
                                     ((unchanged_count++))
                                 fi
                             else
-                                echo
                                 echo -e "${red}Safety: staged sibling missing; leaving $sibling untouched.${reset}"
                             fi
                         fi
                     done
                     if ((total_count > 0)); then
-                        echo
-                        echo -e "${cyan}Config files sync summary:${reset}  ${blue}Total: $total_count${reset}  ${green}Updated: $updated_count${reset}  ${yellow}Unchanged: $unchanged_count${reset}"
+                        echo -e "${gray}Config files sync summary:${reset}  ${gray}Total:${reset} ${orange}$total_count${reset}  ${green}Updated:${reset} ${orange}$updated_count${reset}  ${yellow}Unchanged:${reset} ${orange}$unchanged_count${reset}"
                     fi
                 else
-                    echo
-                    echo -e "\n${cyan}Continuing without syncing changes...${reset}"
+                    echo -e "${yellow}Continuing without syncing changes...${reset}"
                 fi
             fi
             rm -rf ~/meld-temp
-            echo -e "\n\n\n"
         fi
     else
-        echo
-        echo -e "${cyan}Skipping .pacnew/.pacsave handling${reset}"
+        echo -e "${yellow}Skipping .pacnew/.pacsave handling${reset}"
     fi
 fi
 
 # Existing config backups from the single scan are handled here, with no age limit.
 if ((${#backup_files[@]} == 0)); then
-    echo -e "${cyan}No existing config backup files found.${reset}"
+    echo -e "${green}No existing config backup files found.${reset}"
 else
-    echo
     echo -e "${yellow}Found ${#backup_files[@]} existing config backup file(s):${reset}"
     printf '%s\n' "${backup_files[@]}"
-    echo
     deleted_count=0
     skipped_count=0
     for file in "${backup_files[@]}"; do
         [[ -e "$file" ]] || continue
         echo -ne "${yellow}Delete $file? (y)es or any other key: ${reset}"
         read -r confirm
-        echo
         if [[ "$confirm" =~ ^[Yy]$ ]]; then
             if sudo rm -f "$file"; then
-                echo -e "${red}Deleted: $file${reset}"
+                echo -e "${green}Deleted:${reset} ${orange}$file${reset}"
                 ((deleted_count++))
             else
-                echo -e "${red}Failed to delete: $file${reset}"
+                echo -e "${red}Failed to delete:${reset} ${orange}$file${reset}"
                 ((skipped_count++))
             fi
         else
-            echo -e "${blue}Skipped: $file${reset}"
+            echo -e "${yellow}Skipped:${reset} ${orange}$file${reset}"
             ((skipped_count++))
         fi
     done
-    echo -e "\n${cyan}Backup cleanup:${reset}  ${red}Deleted: $deleted_count${reset}  ${yellow}Kept/failed: $skipped_count${reset}"
+    echo -e "${gray}Backup cleanup:${reset}  ${green}Deleted:${reset} ${orange}$deleted_count${reset}  ${yellow}Kept/failed:${reset} ${orange}$skipped_count${reset}"
 fi
 
 # Keep a cheap exact pending count for the final health summary; no second filesystem scan.
@@ -2561,8 +2556,9 @@ done
 
 ((++current_step))
 show_progress $current_step $total_steps
-echo -e "\n\n\n\n${purple}$(printf '%*s' 55 '' | tr ' ' '-') End $(printf '%*s' 55 '' | tr ' ' '-')${reset}"
-echo -e "\n\n\n"
+ui_gap
+echo -e "${purple}$(printf '%*s' 55 '' | tr ' ' '-') End $(printf '%*s' 55 '' | tr ' ' '-')${reset}"
+echo
 
 # Stats after updates
 gnome_version_after="$(get_gnome_version)"
@@ -2574,13 +2570,12 @@ used_gb2=$(awk -v u="$used" 'BEGIN { printf "%.1f", u/1e9 }')
 explicit_diff=$((explicit_count2 - explicit_count))
 used_diff=$(awk -v u1="$used_gb2" -v u2="$used_gb" 'BEGIN { d = u1 - u2; printf "%+.1f", d }')
 
-echo -e "${reset}Disk used: ${used_gb2}GB${reset}  diff: ${orange}${used_diff}${reset}GB"
-echo -e "${reset}Programs: ${explicit_count2}${reset}  diff: ${orange}${explicit_diff}${reset}"
+echo -e "${gray}Disk used:${reset} ${orange}${used_gb2}GB${reset}  ${gray}diff:${reset} ${orange}${used_diff}GB${reset}"
+echo -e "${gray}Programs:${reset} ${orange}${explicit_count2}${reset}  ${gray}diff:${reset} ${orange}${explicit_diff}${reset}"
 
 if [[ "$gnome_version_before" != "$gnome_version_after" ]]; then
-    echo -e "${reset}GNOME version: ${orange}${gnome_version_before}${reset} -> ${orange}${gnome_version_after}${reset}"
+    echo -e "${gray}GNOME version:${reset} ${orange}${gnome_version_before}${reset} -> ${orange}${gnome_version_after}${reset}"
 fi
-echo
 
 # Helper function: list_flatpaks_with_repo_check.
 list_flatpaks_with_repo_check() {
@@ -2595,14 +2590,14 @@ list_flatpaks_with_repo_check() {
     fi
     mapfile -t flatpaks < <(flatpak list --app --columns=application 2> /dev/null | sort)
     if ((${#flatpaks[@]} == 0)); then
-        echo -e "${orange}No Flatpaks installed.${reset}"
+        echo -e "${green}No Flatpaks installed.${reset}"
         return 0
     fi
-    echo -e "${cyan}Flatpaks:  ${orange}${#flatpaks[@]}${reset}"
+    echo -e "${cyan}Flatpaks:${reset} ${orange}${#flatpaks[@]}${reset}"
     for app in "${flatpaks[@]}"; do
         local app_base="${app##*.}"
         if grep -qiF "$app_base" "$repo_file_lower"; then
-            echo -e "${app} ${orange}   in Manjaro repos${reset}"
+            echo -e "${app} ${orange}in Manjaro repos${reset}"
         else
             echo "$app"
         fi
@@ -2627,10 +2622,10 @@ list_aur_with_repo_check() {
     local suffixes=("${defaultsuffixes[@]}")
     mapfile -t aurpkgs < <(pacman -Qm | awk '{print $1}' | sort)
     if ((${#aurpkgs[@]} == 0)); then
-        echo -e "${orange}No AUR packages installed.${reset}"
+        echo -e "${green}No AUR packages installed.${reset}"
         return 0
     fi
-    echo -e "${cyan}AUR packages:  ${orange}${#aurpkgs[@]}${reset}"
+    echo -e "${cyan}AUR packages:${reset} ${orange}${#aurpkgs[@]}${reset}"
     for pkg in "${aurpkgs[@]}"; do
         local base="$pkg"
         local suf
@@ -2641,14 +2636,15 @@ list_aur_with_repo_check() {
             fi
         done
         if grep -qiF "$base" "$repo_file_lower" || grep -qiF "$pkg" "$repo_file_lower"; then
-            echo -e "${pkg} ${orange}   in Manjaro repos${reset}"
+            echo -e "${pkg} ${orange}in Manjaro repos${reset}"
         else
             echo "$pkg"
         fi
     done
-    echo
 }
+echo
 list_aur_with_repo_check
+echo
 list_flatpaks_with_repo_check
 
 # Helper function: check_newer_manjaro_lts_kernel.
@@ -2707,8 +2703,7 @@ print("\n".join(sorted(out, key=lambda s: tuple(map(int,s.split("."))))))
     fi
     if [[ -z "$latest_inst_mm" ]] \
         || [[ "$(printf '%s\n%s\n' "$latest_inst_mm" "$latest_avail_mm" | sort -V | tail -n1)" != "$latest_inst_mm" ]]; then
-        echo
-        echo -e "${red}Newer LTS kernel series available: ${orange}${latest_avail_k}${reset} (installed LTS: ${latest_inst_k:-none})"
+        echo -e "${yellow}Newer LTS kernel series available: ${orange}${latest_avail_k}${yellow} (installed LTS: ${orange}${latest_inst_k:-none}${yellow})${reset}"
     fi
 }
 check_newer_manjaro_lts_kernel
@@ -2720,9 +2715,9 @@ echo -e "${cyan}Post-update health:${reset}"
 pkg_db_output="$(pacman -Dk 2>&1)"
 pkg_db_status=$?
 if ((pkg_db_status == 0)); then
-    echo -e "Package database: ${green}OK${reset}"
+    echo -e "${gray}Package database:${reset} ${green}OK${reset}"
 else
-    echo -e "Package database: ${red}FAIL${reset}"
+    echo -e "${gray}Package database:${reset} ${red}FAIL${reset}"
     {
         echo
         echo "===== POST-UPDATE pacman -Dk FAILURE ====="
@@ -2752,10 +2747,10 @@ for p in "${rebuild_pending[@]}"; do
 done
 
 if ((${#rebuild_pending[@]} == 0)); then
-    echo -e "AUR rebuilds: ${green}OK${reset}"
+    echo -e "${gray}AUR rebuilds:${reset} ${green}OK${reset}"
 elif ((${#rebuild_actionable[@]} == 0)); then
     warning_count=$((${#rebuild_prebuilt[@]} + ${#rebuild_attempted_pending[@]}))
-    echo -e "AUR rebuilds: ${green}0 actionable${reset}  ${yellow}${warning_count} diagnostic warning(s)${reset}"
+    echo -e "${gray}AUR rebuilds:${reset} ${green}0 actionable${reset}  ${yellow}${warning_count} diagnostic warning(s)${reset}"
     {
         echo
         echo "Post-update rebuild-detector diagnostics:"
@@ -2763,7 +2758,7 @@ elif ((${#rebuild_actionable[@]} == 0)); then
         ((${#rebuild_attempted_pending[@]} > 0)) && printf 'still flagged after one rebuild this run: %s\n' "${rebuild_attempted_pending[*]}"
     } >> "$log_path"
 else
-    echo -e "AUR rebuilds: ${yellow}${#rebuild_actionable[@]} actionable pending${reset}"
+    echo -e "${gray}AUR rebuilds:${reset} ${yellow}${#rebuild_actionable[@]} actionable pending${reset}"
     {
         echo
         echo "Post-update actionable rebuild candidates:"
@@ -2783,9 +2778,9 @@ mapfile -t new_failed_units < <(
         <(printf '%s\n' "${failed_units_after[@]}" | sed '/^$/d' | sort -u)
 )
 if ((${#new_failed_units[@]} == 0)); then
-    echo -e "New failed services: ${green}0${reset}"
+    echo -e "${gray}New failed services:${reset} ${green}0${reset}"
 else
-    echo -e "New failed services: ${red}${#new_failed_units[@]}${reset}"
+    echo -e "${gray}New failed services:${reset} ${red}${#new_failed_units[@]}${reset}"
     {
         echo
         echo "New failed systemd units after update:"
@@ -2794,9 +2789,9 @@ else
 fi
 
 if (( ${CONFIG_PENDING_COUNT:-0} == 0 )); then
-    echo -e "Config files pending: ${green}0${reset}"
+    echo -e "${gray}Config files pending:${reset} ${green}0${reset}"
 else
-    echo -e "Config files pending: ${orange}${CONFIG_PENDING_COUNT}${reset}"
+    echo -e "${gray}Config files pending:${reset} ${yellow}${CONFIG_PENDING_COUNT}${reset}"
 fi
 
 #Exit message
