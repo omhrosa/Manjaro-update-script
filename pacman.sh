@@ -99,10 +99,69 @@ if ! sudo -v; then
     exit 1
 fi
 
+# Temporary Flatpak pin state used only during stale-pin probing.
+# on_exit restores these pins if the script is interrupted mid-probe.
+FLATPAK_TEMP_PIN_SCOPE=""
+FLATPAK_TEMP_PINS=()
+
+# List configured Flatpak pin patterns for one installation scope.
+list_flatpak_pins() {
+    local scope="$1"
+    local -a cmd
+
+    if [[ "$scope" == "user" ]]; then
+        cmd=(flatpak --user)
+    else
+        cmd=(flatpak --system)
+    fi
+
+    LC_ALL=C "${cmd[@]}" pin 2>/dev/null \
+        | sed -n 's/^[[:space:]]\+\([^[:space:]]\+\)[[:space:]]*$/\1/p'
+}
+
+# Restore pins removed temporarily by the stale-pin probe.
+restore_temp_flatpak_pins() {
+    [[ -n "${FLATPAK_TEMP_PIN_SCOPE:-}" ]] || return 0
+    ((${#FLATPAK_TEMP_PINS[@]} > 0)) || return 0
+
+    local scope="$FLATPAK_TEMP_PIN_SCOPE"
+    local -a write_cmd
+    local current pin
+    local failed=0
+
+    if [[ "$scope" == "user" ]]; then
+        write_cmd=(flatpak --user)
+    else
+        # on_exit must never block on a password prompt.
+        write_cmd=(sudo -n flatpak --system)
+    fi
+
+    current="$(list_flatpak_pins "$scope")"
+
+    for pin in "${FLATPAK_TEMP_PINS[@]}"; do
+        if ! grep -Fxq -- "$pin" <<< "$current"; then
+            if ! "${write_cmd[@]}" pin "$pin" >/dev/null 2>&1; then
+                ((failed++))
+            fi
+        fi
+    done
+
+    if ((failed == 0)); then
+        FLATPAK_TEMP_PIN_SCOPE=""
+        FLATPAK_TEMP_PINS=()
+        return 0
+    fi
+
+    return 1
+}
+
 # Handle cleanup and log finalization on exit or interruption.
 # Stops sudo keepalive, cleans tmp logs, and restores stdio.
 on_exit() {
     local rc=$?
+    if ! restore_temp_flatpak_pins; then
+        echo -e "${red}WARNING: failed to restore one or more temporary Flatpak pins.${reset}" > /dev/tty
+    fi
     progress_ui_end
     [[ -n "${SUDOREFRESHPID:-}" ]] && kill "$SUDOREFRESHPID" 2> /dev/null || true
     if [[ -z "${log_path:-}" || ! -f "${log_path:-}" ]]; then
@@ -1768,11 +1827,521 @@ if [ ${#orphaned_packages[@]} -ne 0 ]; then
 else
     echo -e "${green}No orphaned packages found.${reset}"
 fi
+
+
+# Interactive review of explicitly installed leaf packages.
+# Insert immediately after the existing pacman orphan cleanup.
+review_leaf_packages() {
+    local immune_file="$HOME/.immune-list"
+    local pkg info desc size optional choice plan member tmp
+    local -a leaves=() candidates=()
+    local idx=0 added=0 blocked=0
+
+    ui_gap
+    echo -e "${cyan}Checking explicitly installed leaf packages...${reset}"
+    if [[ ! -f "$immune_file" || ! -r "$immune_file" || ! -w "$immune_file" ]]; then
+        echo -e "${yellow}Immune file missing or inaccessible: ${orange}$immune_file${reset}"
+        echo -e "${yellow}Debloat skipped; immune file will not be created or overwritten.${reset}"
+        return 0
+    fi
+
+    # Capture query status; process substitution alone would mask pacman failures.
+    local query_output
+    if ! query_output="$(pacman -Qettq)"; then
+        echo -e "${red}Could not query pacman; debloat skipped.${reset}"
+        return 0
+    fi
+    if [[ -n "$query_output" ]]; then
+        mapfile -t leaves <<< "$query_output"
+    fi
+    for pkg in "${leaves[@]}"; do
+        grep -Fxq -- "$pkg" "$immune_file" || candidates+=("$pkg")
+    done
+    if ((${#candidates[@]} == 0)); then
+        echo -e "${green}No unreviewed leaf packages.${reset}"
+        return 0
+    fi
+    echo -e "${gray}Packages to review: ${orange}${#candidates[@]}${reset}"
+
+    for pkg in "${candidates[@]}"; do
+        ((++idx))
+        # An earlier -Rns may already have removed the next candidate.
+        info="$(LC_ALL=C pacman -Qi "$pkg" 2>/dev/null)" || continue
+        desc="$(awk '/^Description[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$info")"
+        size="$(awk '/^Installed Size[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$info")"
+        optional="$(awk '/^Optional For[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$info")"
+
+        printf '\n'
+        echo -e "${cyan}[$idx/${#candidates[@]}] ${orange}$pkg${reset}  ${gray}(${size:-size unknown})${reset}"
+        echo -e "${gray}${desc:-No description}${reset}"
+        [[ -n "$optional" && "$optional" != "None" ]] &&
+            echo -e "${yellow}Optional for: ${orange}$optional${reset}"
+
+        while true; do
+            echo -ne "${yellow}(i)mmune  (u)ninstall  (s)kip [Enter]: ${reset}"
+            if ! read -r choice; then
+                echo -e "${yellow}Input closed; ending review.${reset}"
+                break 2
+            fi
+            case "${choice,,}" in
+                ''|s)
+                    echo -e "${gray}Skipped: $pkg${reset}"
+                    break
+                    ;;
+                i)
+                    if printf '%s\n' "$pkg" >> "$immune_file"; then
+                        ((++added))
+                        echo -e "${green}Added to immunity: $pkg${reset}"
+                    else
+                        echo -e "${red}Cannot write immune list: $immune_file${reset}"
+                    fi
+                    break
+                    ;;
+                u)
+                    prompt_for_db_lock_resolution
+                    # --print-format implies --print: no changes are made here.
+                    if ! plan="$(LC_ALL=C pacman -Rs --print-format '%n' "$pkg")" || [[ -z "$plan" ]]; then
+                        echo -e "${red}Unable to preview removal of $pkg; skipped.${reset}"
+                        break
+                    fi
+                    blocked=0
+                    echo -e "${yellow}Planned removal (including unused dependencies):${reset}"
+                    while IFS= read -r member; do
+                        [[ -z "$member" ]] && continue
+                        echo -e "  ${orange}$member${reset}"
+                        if grep -Fxq -- "$member" "$immune_file"; then
+                            echo -e "${red}BLOCKED: $member is on the immune list.${reset}"
+                            blocked=1
+                        fi
+                    done <<< "$plan"
+                    if ((blocked)); then
+                        echo -e "${red}Removal cancelled to protect the immune list.${reset}"
+                        break
+                    fi
+                    echo -e "${yellow}Pacman will ask for final confirmation.${reset}"
+                    if sudo pacman -Rns "$pkg"; then
+                        echo -e "${green}Removed: $pkg${reset}"
+                    else
+                        echo -e "${yellow}Not removed (cancelled or failed): $pkg${reset}"
+                    fi
+                    break
+                    ;;
+                *)
+                    echo -e "${yellow}Invalid selection: choose i, u or s.${reset}"
+                    ;;
+            esac
+        done
+    done
+
+    # Save additions immediately above; sort/deduplicate once at the end.
+    if ((added)); then
+        if tmp="$(mktemp "${immune_file}.XXXXXX")"; then
+            if LC_ALL=C sort -u "$immune_file" > "$tmp" &&
+               chmod 600 "$tmp" && mv -f -- "$tmp" "$immune_file"; then
+                echo -e "${green}Immune list updated: $added added; sorted and saved.${reset}"
+            else
+                echo -e "${red}Could not sort immune list; added entries remain saved.${reset}"
+                rm -f -- "$tmp"
+            fi
+        else
+            echo -e "${red}Could not create temporary file; additions remain saved.${reset}"
+        fi
+    fi
+}
+review_leaf_packages
+
+
 prompt_for_db_lock_resolution
 if ! run_command bash -c "yes | sudo pacman -Scc"; then
     echo -e "${red}Failed to clean package cache with pacman -Scc, trying manual cache deletion...${reset}"
     run_command sudo rm -rf /var/cache/pacman/pkg/*
 fi
+
+# Generic Flatpak stale-pin detection.
+# Temporarily removes all pins together, asks Flatpak which runtimes become unused,
+# restores every pin immediately, then asks before making any permanent pin change.
+ui_gap
+echo -e "${cyan}Checking Flatpak pins for unused runtimes...${reset}"
+
+cleanup_flatpak_pins() {
+
+    # Match one Flatpak pin pattern against a full installed runtime ref.
+    # Pin patterns are partial refs; '*' is matched independently per ref component.
+    fp_pin_matches_ref() {
+        local pattern="$1"
+        local ref="$2"
+
+        [[ "$ref" == runtime/* ]] || return 1
+
+        local p="${pattern#runtime/}"
+        local r="${ref#runtime/}"
+        local rid rarch rbranch
+        local pid parch pbranch rest
+
+        IFS='/' read -r rid rarch rbranch <<< "$r"
+
+        pid="${p%%/*}"
+        parch=""
+        pbranch=""
+
+        if [[ "$p" == */* ]]; then
+            rest="${p#*/}"
+            parch="${rest%%/*}"
+
+            if [[ "$rest" == */* ]]; then
+                pbranch="${rest#*/}"
+            fi
+        fi
+
+        [[ "$rid" == $pid ]] || return 1
+        [[ -z "$parch" || "$rarch" == $parch ]] || return 1
+        [[ -z "$pbranch" || "$rbranch" == $pbranch ]] || return 1
+
+        return 0
+    }
+
+    # Preview Flatpak's own --unused result for one architecture without removing
+    # anything. Every confirmation is answered "no" and the transaction table is
+    # converted to ID|ARCH|BRANCH records.
+    fp_preview_unused_arch() {
+        local scope="$1"
+        local arch="$2"
+        local result_file="$3"
+        local raw_file="$4"
+        local -a cmd
+
+        if [[ "$scope" == "user" ]]; then
+            cmd=(env LC_ALL=C flatpak --user uninstall --unused "--arch=$arch")
+        else
+            cmd=(sudo env LC_ALL=C flatpak --system uninstall --unused "--arch=$arch")
+        fi
+
+        : > "$raw_file"
+
+        yes n | "${cmd[@]}" > "$raw_file" 2>&1
+
+        # If Flatpak itself warns that an extension may still be used, do not
+        # try to decide whether the warning is safe to ignore.
+        if grep -qF "Really remove?" "$raw_file" \
+            || grep -qF "applications using the extension" "$raw_file"; then
+            return 2
+        fi
+
+        if grep -qF "Nothing unused to uninstall" "$raw_file"; then
+            return 0
+        fi
+
+        if grep -qF "Proceed with these changes" "$raw_file"; then
+            awk -v arch="$arch" '
+                $1 ~ /^[0-9]+\.$/ && $NF == "r" {
+                    print $(NF-2) "|" arch "|" $(NF-1)
+                }
+            ' "$raw_file" >> "$result_file"
+            return 0
+        fi
+
+        # Unknown CLI output: fail closed instead of guessing.
+        return 1
+    }
+
+    # Preview all architectures currently present in one Flatpak installation.
+    fp_preview_unused() {
+        local scope="$1"
+        local result_file="$2"
+        local raw_prefix="$3"
+        shift 3
+        local -a arches=("$@")
+
+        : > "$result_file"
+
+        local arch status
+        for arch in "${arches[@]}"; do
+            fp_preview_unused_arch "$scope" "$arch" "$result_file" "${raw_prefix}-${arch}.raw"
+            status=$?
+            ((status == 0)) || return "$status"
+        done
+
+        sort -u -o "$result_file" "$result_file"
+        return 0
+    }
+
+    local scope
+
+    for scope in user system; do
+        local label="${scope^}"
+        local -a read_cmd write_cmd
+
+        if [[ "$scope" == "user" ]]; then
+            read_cmd=(flatpak --user)
+            write_cmd=(flatpak --user)
+        else
+            read_cmd=(flatpak --system)
+            write_cmd=(sudo flatpak --system)
+        fi
+
+        local -a pins installed_refs arches
+
+        mapfile -t pins < <(list_flatpak_pins "$scope")
+
+        if ((${#pins[@]} == 0)); then
+            echo -e "${gray}${label}:${reset} ${green}No Flatpak pins found.${reset}"
+            continue
+        fi
+
+        # Build canonical runtime refs ourselves from explicit Flatpak columns.
+        # `flatpak list --columns=ref` does not include the `runtime/` prefix,
+        # while pin patterns may do so; normalizing here keeps matching generic.
+        mapfile -t installed_refs < <(
+            "${read_cmd[@]}" list --runtime --all --columns=application,arch,branch 2>/dev/null \
+                | awk 'NF >= 3 {print "runtime/" $1 "/" $2 "/" $3}' \
+                | sort -u
+        )
+
+        mapfile -t arches < <(
+            printf '%s\n' "${installed_refs[@]}" \
+                | awk -F/ 'NF >= 4 && $3 != "" {print $3}' \
+                | sort -u
+        )
+
+        # No runtime is installed in this scope. All pins are unmatched policy
+        # entries; ask about them rather than inventing dependency logic.
+        if ((${#arches[@]} == 0)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Pin(s) found but no installed runtimes match this scope:${reset}"
+            printf '  %s\n' "${pins[@]}"
+            echo -ne "${yellow}Remove these unmatched ${scope} pins? (y)es or any other key to keep: ${reset}"
+            read -r ans
+            if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+                local removed_empty=0 pin_empty
+                for pin_empty in "${pins[@]}"; do
+                    if "${write_cmd[@]}" pin --remove "$pin_empty"; then
+                        ((removed_empty++))
+                    else
+                        echo -e "${red}Failed to remove Flatpak pin:${reset} ${orange}${pin_empty}${reset}"
+                    fi
+                done
+                echo -e "${gray}${label}:${reset} ${green}${removed_empty} Flatpak pin(s) removed.${reset}"
+            else
+                echo -e "${yellow}${label} unmatched pins kept by user choice.${reset}"
+            fi
+            continue
+        fi
+
+        local base_refs="/tmp/manjaro/flatpak-pins-${scope}-base.txt"
+        local unpinned_refs="/tmp/manjaro/flatpak-pins-${scope}-unpinned.txt"
+        local new_refs="/tmp/manjaro/flatpak-pins-${scope}-new.txt"
+        local base_raw="/tmp/manjaro/flatpak-pins-${scope}-base"
+        local unpinned_raw="/tmp/manjaro/flatpak-pins-${scope}-unpinned"
+
+        # Baseline: refs already unused while all configured pins are active.
+        fp_preview_unused "$scope" "$base_refs" "$base_raw" "${arches[@]}"
+        local preview_status=$?
+
+        if ((preview_status == 2)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Flatpak reported dependency warnings during unused-runtime detection.${reset}"
+            echo -e "${yellow}Pin analysis skipped for safety.${reset}"
+            continue
+        elif ((preview_status != 0)); then
+            echo -e "${gray}${label}:${reset} ${red}Could not reliably determine the current unused Flatpak set.${reset}"
+            echo -e "${yellow}Pin analysis skipped; no pins were changed.${reset}"
+            continue
+        fi
+
+        # Remove every pin together during the probe. Testing one pin at a time
+        # can hide groups of mutually-related stale runtimes/extensions.
+        FLATPAK_TEMP_PIN_SCOPE="$scope"
+        FLATPAK_TEMP_PINS=("${pins[@]}")
+
+        local unpin_failed=false
+        local pin
+
+        for pin in "${pins[@]}"; do
+            if ! "${write_cmd[@]}" pin --remove "$pin" >/dev/null 2>&1; then
+                echo -e "${gray}${label}:${reset} ${red}Failed to temporarily remove pin:${reset} ${orange}${pin}${reset}"
+                unpin_failed=true
+                break
+            fi
+        done
+
+        if [[ "$unpin_failed" == true ]]; then
+            if ! restore_temp_flatpak_pins; then
+                echo -e "${red}CRITICAL: failed to restore temporary Flatpak pins.${reset}"
+                exit 1
+            fi
+
+            echo -e "${yellow}${label} pin analysis skipped.${reset}"
+            continue
+        fi
+
+        # Ask Flatpak again with no pins influencing its dependency resolver.
+        fp_preview_unused "$scope" "$unpinned_refs" "$unpinned_raw" "${arches[@]}"
+        preview_status=$?
+
+        # Restore every pin before analysing results or asking the user anything.
+        if ! restore_temp_flatpak_pins; then
+            echo -e "${red}CRITICAL: failed to restore temporary Flatpak pins.${reset}"
+            exit 1
+        fi
+
+        if ((preview_status == 2)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Flatpak reported dependency warnings while testing unpinned runtimes.${reset}"
+            echo -e "${yellow}Pins were restored and cleanup was skipped for safety.${reset}"
+            continue
+        elif ((preview_status != 0)); then
+            echo -e "${gray}${label}:${reset} ${red}Could not reliably analyse Flatpak pins.${reset}"
+            echo -e "${yellow}Pins were restored and left unchanged.${reset}"
+            continue
+        fi
+
+        # Only refs newly reported as unused after removing the pins are refs
+        # whose automatic cleanup was being prevented by those pins.
+        comm -13 "$base_refs" "$unpinned_refs" > "$new_refs"
+
+        declare -A newly_unused=()
+        local id arch branch
+
+        while IFS='|' read -r id arch branch; do
+            [[ -n "$id" && -n "$arch" && -n "$branch" ]] || continue
+            newly_unused["$id|$arch|$branch"]=1
+        done < "$new_refs"
+
+        local -a removable_pins=()
+        local -a mixed_pins=()
+        local -a unmatched_pins=()
+        declare -A covered_unused=()
+
+        local ref r
+        local matched_any matched_unused matched_used
+
+        for pin in "${pins[@]}"; do
+            matched_any=false
+            matched_unused=false
+            matched_used=false
+
+            for ref in "${installed_refs[@]}"; do
+                if ! fp_pin_matches_ref "$pin" "$ref"; then
+                    continue
+                fi
+
+                matched_any=true
+
+                r="${ref#runtime/}"
+                id="${r%%/*}"
+                r="${r#*/}"
+                arch="${r%%/*}"
+                branch="${r#*/}"
+
+                if [[ -n "${newly_unused["$id|$arch|$branch"]:-}" ]]; then
+                    matched_unused=true
+                    covered_unused["$id|$arch|$branch"]=1
+                else
+                    matched_used=true
+                fi
+            done
+
+            if [[ "$matched_any" == false ]]; then
+                unmatched_pins+=("$pin")
+            elif [[ "$matched_unused" == true && "$matched_used" == true ]]; then
+                mixed_pins+=("$pin")
+            elif [[ "$matched_unused" == true ]]; then
+                removable_pins+=("$pin")
+            fi
+        done
+
+        # If Flatpak found a newly-unused ref that cannot be mapped back to a
+        # configured pin, the model is incomplete. Ask nothing and change nothing.
+        local mapping_failed=false
+        local key
+
+        for key in "${!newly_unused[@]}"; do
+            if [[ -z "${covered_unused[$key]:-}" ]]; then
+                mapping_failed=true
+                echo -e "${gray}${label}:${reset} ${yellow}Could not map unused ref to a pin:${reset} ${orange}${key}${reset}"
+            fi
+        done
+
+        if [[ "$mapping_failed" == true ]]; then
+            echo -e "${yellow}Pin cleanup skipped for ${scope}; no pins were changed.${reset}"
+            continue
+        fi
+
+        local removed_count=0
+        local ans
+
+        if ((${#removable_pins[@]} > 0)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Pin(s) protecting only currently unused runtimes:${reset}"
+            printf '  %s\n' "${removable_pins[@]}"
+
+            echo -ne "${yellow}Remove these ${scope} Flatpak pins? (y)es or any other key to keep: ${reset}"
+            read -r ans
+
+            if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+                for pin in "${removable_pins[@]}"; do
+                    if "${write_cmd[@]}" pin --remove "$pin"; then
+                        ((removed_count++))
+                    else
+                        echo -e "${red}Failed to remove Flatpak pin:${reset} ${orange}${pin}${reset}"
+                    fi
+                done
+            else
+                echo -e "${yellow}${label} unused-runtime pins kept by user choice.${reset}"
+            fi
+        fi
+
+        # Broad patterns that cover both newly-unused and still-needed refs are
+        # ambiguous policy. Show them separately and ask instead of guessing.
+        if ((${#mixed_pins[@]} > 0)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Broad pin(s) matching both unused and still-used runtimes:${reset}"
+            printf '  %s\n' "${mixed_pins[@]}"
+
+            echo -ne "${yellow}Remove these mixed ${scope} pins too? (y)es or any other key to keep: ${reset}"
+            read -r ans
+
+            if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+                for pin in "${mixed_pins[@]}"; do
+                    if "${write_cmd[@]}" pin --remove "$pin"; then
+                        ((removed_count++))
+                    else
+                        echo -e "${red}Failed to remove Flatpak pin:${reset} ${orange}${pin}${reset}"
+                    fi
+                done
+            else
+                echo -e "${yellow}${label} mixed pins kept by user choice.${reset}"
+            fi
+        fi
+
+        # A pin with no installed match can be stale, but it can also be an
+        # intentional future policy. Always ask.
+        if ((${#unmatched_pins[@]} > 0)); then
+            echo -e "${gray}${label}:${reset} ${yellow}Pin(s) matching no installed runtime:${reset}"
+            printf '  %s\n' "${unmatched_pins[@]}"
+
+            echo -ne "${yellow}Remove these unmatched ${scope} pins? (y)es or any other key to keep: ${reset}"
+            read -r ans
+
+            if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+                for pin in "${unmatched_pins[@]}"; do
+                    if "${write_cmd[@]}" pin --remove "$pin"; then
+                        ((removed_count++))
+                    else
+                        echo -e "${red}Failed to remove Flatpak pin:${reset} ${orange}${pin}${reset}"
+                    fi
+                done
+            else
+                echo -e "${yellow}${label} unmatched pins kept by user choice.${reset}"
+            fi
+        fi
+
+        if ((removed_count > 0)); then
+            echo -e "${gray}${label}:${reset} ${green}${removed_count} Flatpak pin(s) removed.${reset}"
+        elif ((${#removable_pins[@]} == 0 \
+                && ${#mixed_pins[@]} == 0 \
+                && ${#unmatched_pins[@]} == 0)); then
+            echo -e "${gray}${label}:${reset} ${green}No removable Flatpak pins detected.${reset}"
+        fi
+    done
+}
+
+cleanup_flatpak_pins
 
 # Flatpak cleanup
 if ! run_command flatpak uninstall --unused -y; then
@@ -2095,8 +2664,8 @@ ui_gap
 echo -e "${cyan}Checking thumbnails, screenshots, downloads, and trash...${reset}"
 TARGETS=(
     "$HOME/.cache/thumbnails"
-    "$HOME/Screenshots"
-    "$HOME/Downloads"
+  #"$HOME/Screenshots"
+  #"$HOME/Downloads"
 )
 TRASH_SUBFOLDERS=(files info expunged)
 for SUB in "${TRASH_SUBFOLDERS[@]}"; do
