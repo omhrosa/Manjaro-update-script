@@ -1114,7 +1114,18 @@ replace_aur_with_repo() {
             done
 
             if [[ " ${repo_pkgs[*]} " == *" $base "* ]]; then
-                to_replace+=("$aur|$base")
+                echo -e "${cyan}Exact repo match:${reset} ${orange}${aur}${reset} -> ${orange}${base}${reset}" > /dev/tty
+                local choice
+                while true; do
+                    echo -ne "${yellow}[1] Replace  [0] Skip  [x] Exclude permanently (Enter=1): ${reset}" > /dev/tty
+                    read -r choice < /dev/tty || return 1
+                    case "${choice,,}" in
+                        1 | "") to_replace+=("$aur|$base"); break ;;
+                        0) break ;;
+                        x) add_to_exclude_file "$aur"; break ;;
+                        *) echo -e "${yellow}Invalid choice. Try again.${reset}" > /dev/tty ;;
+                    esac
+                done
             else
                 local matched_pkg
                 matched_pkg="$(fuzzy_match "$aur" "$base")"
@@ -1324,7 +1335,18 @@ replace_flatpaks_with_repo() {
             base="$(fp_flatpak_base_from_appid "$appid")"
 
             if [[ " ${repo_pkgs[*]} " == *" $base "* ]]; then
-                to_replace+=("$appid|$origin|$install|$base")
+                echo -e "${cyan}Exact repo match:${reset} ${orange}${appid}${reset} -> ${orange}${base}${reset}" > /dev/tty
+                local choice
+                while true; do
+                    echo -ne "${yellow}[1] Replace  [0] Skip  [x] Exclude permanently (Enter=1): ${reset}" > /dev/tty
+                    read -r choice < /dev/tty || return 1
+                    case "${choice,,}" in
+                        1 | "") to_replace+=("$appid|$origin|$install|$base"); break ;;
+                        0) break ;;
+                        x) fp_add_to_exclude_file "$appid"; break ;;
+                        *) echo -e "${yellow}Invalid choice. Try again.${reset}" > /dev/tty ;;
+                    esac
+                done
             else
                 matched_pkg="$(fp_fuzzy_match "$appid" "$base")"
                 [[ -n "$matched_pkg" ]] && to_replace+=("$appid|$origin|$install|$matched_pkg") || true
@@ -1579,103 +1601,64 @@ choose_provider() {
     return 0
 }
 
-# Rebuild handling state for this script run. A package is rebuilt at most once;
-# prebuilt -bin packages are reported but never "repaired" by installing arbitrary
-# packages that happen to contain an old SONAME.
-declare -A REBUILD_ATTEMPTED=()
+# Shared rebuild exclusion policy for both the active pass and final health check.
+# Repackaging a prebuilt binary cannot relink it against changed system libraries.
+rebuild_is_excluded() {
+    case "$1" in
+        *-bin | viber) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 rebuild_aur_if_needed() {
     ui_gap
-    echo -e "${cyan}Checking for packages that need rebuild (rebuild-detector)...${reset}"
+    echo -e "${cyan}Checking AUR rebuilds...${reset}"
 
-    local -a need_rebuild=()
-    mapfile -t need_rebuild < <(
+    local -a flagged=()
+    mapfile -t flagged < <(
         checkrebuild 2> /dev/null \
             | awk '$1=="foreign"{print $2}' \
             | sort -u
     )
 
-    if ((${#need_rebuild[@]} == 0)); then
-        echo -e "${green}No rebuilds needed.${reset}"
+    if ((${#flagged[@]} == 0)); then
+        echo -e "${green}No AUR rebuilds needed.${reset}"
         return 0
     fi
 
-    local -A is_aur=()
-    local p
-    while read -r p _; do
-        [[ -n "$p" ]] && is_aur["$p"]=1
+    local -A installed_foreign=()
+    local pkg
+    while read -r pkg _; do
+        [[ -n "$pkg" ]] && installed_foreign["$pkg"]=1
     done < <(pacman -Qm)
 
-    local -a candidates=()
-    for p in "${need_rebuild[@]}"; do
-        [[ -n "${is_aur[$p]:-}" ]] && candidates+=("$p")
-    done
-
-    if ((${#candidates[@]} == 0)); then
-        echo -e "${yellow}Flagged but none are installed AUR packages.${reset}"
-        return 0
-    fi
-
-    echo -e "${gray}Candidates:${reset} ${orange}${candidates[*]}${reset}"
-
     local -a to_rebuild=()
-    local -a prebuilt_skipped=()
-    local -a already_attempted=()
-    local pkg
-
-    for pkg in "${candidates[@]}"; do
-        echo -e "${cyan}Analyzing:${reset} ${orange}${pkg}${reset}"
-
-        # A -bin package contains upstream/prebuilt ELF objects. Re-running its
-        # PKGBUILD only repackages the same binaries; it cannot relink them against
-        # current system libraries. Also, never install an unrelated package merely
-        # because pacman/yay -F says it owns the missing SONAME.
-        if [[ "$pkg" == *-bin || "$pkg" == "viber" ]]; then
-            prebuilt_skipped+=("$pkg")
-            echo -e "${yellow}Prebuilt -bin package flagged by rebuild-detector.${reset}"
-            echo -e "${gray}Automatic rebuild/provider installation skipped; wait for an upstream/AUR package update.${reset}"
-            continue
+    local excluded_count=0
+    for pkg in "${flagged[@]}"; do
+        [[ -n "${installed_foreign[$pkg]:-}" ]] || continue
+        if rebuild_is_excluded "$pkg"; then
+            ((excluded_count++))
+        else
+            to_rebuild+=("$pkg")
         fi
-
-        # rebuild_aur_if_needed is intentionally called again after Topgrade.
-        # Never rebuild the same package twice in one script run if checkrebuild
-        # continues to flag it after the first attempt.
-        if [[ -n "${REBUILD_ATTEMPTED[$pkg]:-}" ]]; then
-            already_attempted+=("$pkg")
-            echo -e "${yellow}Already rebuilt once during this run; still flagged, not rebuilding again.${reset}"
-            continue
-        fi
-
-        to_rebuild+=("$pkg")
     done
-
-    if ((${#prebuilt_skipped[@]} > 0)); then
-        echo -e "${yellow}Prebuilt rebuild-detector warnings:${reset} ${orange}${prebuilt_skipped[*]}${reset}"
-    fi
-
-    if ((${#already_attempted[@]} > 0)); then
-        echo -e "${yellow}Persistent flags after one rebuild attempt:${reset} ${already_attempted[*]}"
-    fi
 
     if ((${#to_rebuild[@]} == 0)); then
-        echo -e "${green}No actionable AUR rebuilds in this pass.${reset}"
+        if ((excluded_count)); then
+            echo -e "${green}No actionable AUR rebuilds (${excluded_count} excluded).${reset}"
+        else
+            echo -e "${green}No actionable AUR rebuilds.${reset}"
+        fi
         return 0
     fi
 
     echo -e "${cyan}Rebuilding:${reset} ${orange}${to_rebuild[*]}${reset}"
-
-    # Mark before invoking yay so the post-Topgrade pass cannot immediately
-    # repeat a failed or ineffective rebuild. A new script run gets a fresh state.
-    for pkg in "${to_rebuild[@]}"; do
-        REBUILD_ATTEMPTED["$pkg"]=1
-    done
-
     if ! run_command yay -S --noconfirm --rebuild --rebuildtree --cleanafter --editmenu=false "${to_rebuild[@]}"; then
-        echo -e "${red}Rebuild step failed.${reset}"
+        echo -e "${red}AUR rebuild failed.${reset}"
         return 1
     fi
 
-    echo -e "${green}Rebuild step completed.${reset}"
+    echo -e "${green}AUR rebuild completed.${reset}"
     return 0
 }
 # ---- Call site: hard gate updates, then rebuild ----
@@ -1758,7 +1741,9 @@ echo -e "${cyan}Running:${reset} ${orange}topgrade${reset}"
 
 if command -v topgrade >/dev/null; then
     # 1. Force refresh firmware DB
-    sudo fwupdmgr refresh --force >/dev/null 2>&1
+    if ! sudo timeout -k 5s 30s fwupdmgr refresh --force; then
+    echo -e "${yellow}Firmware metadata refresh failed or timed out; continuing...${reset}"
+fi
 
     # 2. Topgrade AUTO για όλα εκτός firmware
     set -o pipefail
@@ -1781,7 +1766,7 @@ fi
     # fwupdmgr human-readable output is not stable for parsing. Exit status 2 means
     # the command completed successfully but there were no actions/updates.
     fwupd_json="/tmp/manjaro/fwupd-updates.json"
-    sudo fwupdmgr get-updates --json > "$fwupd_json" 2>/dev/null
+    sudo timeout -k 5s 30s fwupdmgr get-updates --json > "$fwupd_json" 2>/dev/null
     fwupd_status=$?
 
     case "$fwupd_status" in
@@ -1800,9 +1785,6 @@ fi
             ;;
     esac
 
-    if ! rebuild_aur_if_needed; then
-        echo -e "${yellow}Post-Topgrade rebuild check failed, continuing...${reset}"
-    fi
 else
     echo -e "${yellow}Topgrade not installed, skipping...${reset}"
 fi
@@ -1951,11 +1933,71 @@ review_leaf_packages() {
 review_leaf_packages
 
 
-prompt_for_db_lock_resolution
-if ! run_command bash -c "yes | sudo pacman -Scc"; then
-    echo -e "${red}Failed to clean package cache with pacman -Scc, trying manual cache deletion...${reset}"
-    run_command sudo rm -rf /var/cache/pacman/pkg/*
-fi
+# Wait rather than skipping pacman cache cleanup when another package manager is active.
+# A stale db.lck is handled by the existing interactive lock-resolution guard.
+pacman_cache_manager_running() {
+    command -v pgrep >/dev/null 2>&1 &&
+        pgrep -x 'pacman|yay|paru|topgrade|pamac-cli' >/dev/null 2>&1
+}
+
+wait_for_pacman_cache_access() {
+    local waited=0
+    while [[ -e /var/lib/pacman/db.lck ]] || pacman_cache_manager_running; do
+        if [[ -e /var/lib/pacman/db.lck ]] &&
+            ! pacman_cache_manager_running &&
+            ! sudo fuser -s /var/lib/pacman/db.lck >/dev/null 2>&1; then
+            echo -e "${yellow}Pacman lock may be stale; manual resolution required.${reset}"
+            prompt_for_db_lock_resolution
+            continue
+        fi
+
+        if ((waited == 0)); then
+            echo -e "${cyan}Waiting for the active package manager before cache cleanup...${reset}"
+        fi
+        sleep 5
+        ((waited += 5))
+        if ((waited % 60 == 0)); then
+            echo -e "${gray}Still waiting for package manager (${waited}s).${reset}"
+        fi
+    done
+}
+
+# pacman -Scc cannot remove leftover download-* directories itself.
+# Remove only empty temporary directories; never force-delete the cache.
+# Retry after lock contention, and require explicit retry/abort on other failures.
+while true; do
+    wait_for_pacman_cache_access
+
+    if [[ -d /var/cache/pacman/pkg ]]; then
+        if ! sudo find /var/cache/pacman/pkg -mindepth 1 -maxdepth 1 \
+            -type d -name 'download-*' -empty -exec rmdir -- {} +; then
+            echo -e "${yellow}Could not remove some empty pacman download directories.${reset}"
+        fi
+    fi
+
+    if run_command sudo pacman -Scc --noconfirm; then
+        break
+    fi
+
+    # A package manager may have started between the check and pacman's lock acquisition.
+    if [[ -e /var/lib/pacman/db.lck ]] || pacman_cache_manager_running; then
+        echo -e "${yellow}Package manager contention; waiting and retrying cache cleanup.${reset}"
+        continue
+    fi
+
+    while true; do
+        echo -ne "${yellow}Pacman cache cleanup failed. (r)etry or (e)xit update: ${reset}"
+        if ! read -r cache_choice < /dev/tty; then
+            echo -e "${red}No input available; cache cleanup unresolved. Exiting.${reset}"
+            exit 1
+        fi
+        case "${cache_choice,,}" in
+            r) break ;;
+            e) echo -e "${red}Cache cleanup unresolved. Exiting.${reset}"; exit 1 ;;
+            *) echo -e "${yellow}Please enter r or e.${reset}" ;;
+        esac
+    done
+done
 
 # Generic Flatpak stale-pin detection.
 # Temporarily removes all pins together, asks Flatpak which runtimes become unused,
@@ -2032,11 +2074,17 @@ cleanup_flatpak_pins() {
         fi
 
         if grep -qF "Proceed with these changes" "$raw_file"; then
-            awk -v arch="$arch" '
+            # Flatpak CLI versions may print either ID/Branch/Op or ID/Arch/Branch/Op.
+            # Identify the optional Arch column before extracting the runtime ID.
+            if ! awk -v arch="$arch" '
                 $1 ~ /^[0-9]+\.$/ && $NF == "r" {
-                    print $(NF-2) "|" arch "|" $(NF-1)
+                    id = ($(NF-2) == arch ? $(NF-3) : $(NF-2))
+                    if (id !~ /\./) exit 1
+                    print id "|" arch "|" $(NF-1)
                 }
-            ' "$raw_file" >> "$result_file"
+            ' "$raw_file" >> "$result_file"; then
+                return 1
+            fi
             return 0
         fi
 
@@ -3142,9 +3190,6 @@ used_diff=$(awk -v u1="$used_gb2" -v u2="$used_gb" 'BEGIN { d = u1 - u2; printf 
 echo -e "${gray}Disk used:${reset} ${orange}${used_gb2}GB${reset}  ${gray}diff:${reset} ${orange}${used_diff}GB${reset}"
 echo -e "${gray}Programs:${reset} ${orange}${explicit_count2}${reset}  ${gray}diff:${reset} ${orange}${explicit_diff}${reset}"
 
-if [[ "$gnome_version_before" != "$gnome_version_after" ]]; then
-    echo -e "${gray}GNOME version:${reset} ${orange}${gnome_version_before}${reset} -> ${orange}${gnome_version_after}${reset}"
-fi
 
 # Helper function: list_flatpaks_with_repo_check.
 list_flatpaks_with_repo_check() {
@@ -3275,7 +3320,7 @@ print("\n".join(sorted(out, key=lambda s: tuple(map(int,s.split("."))))))
         echo -e "${yellow}Newer LTS kernel series available: ${orange}${latest_avail_k}${yellow} (installed LTS: ${orange}${latest_inst_k:-none}${yellow})${reset}"
     fi
 }
-check_newer_manjaro_lts_kernel
+# The kernel notification runs last, after GNOME and post-update health.
 
 # Concise post-update health summary.
 echo
@@ -3299,42 +3344,19 @@ mapfile -t rebuild_pending < <(
     checkrebuild 2> /dev/null | awk '$1=="foreign"{print $2}' | sort -u
 )
 
-# Distinguish rebuilds that can still be acted on from persistent diagnostics.
-# -bin packages cannot be relinked locally, and a package already rebuilt once in
-# this run must not trigger a second identical rebuild.
+# Only genuinely actionable, non-excluded rebuilds belong in health warnings.
+# An item still flagged after the earlier rebuild remains pending for diagnosis;
+# no second rebuild attempt is made during the current run.
 rebuild_actionable=()
-rebuild_prebuilt=()
-rebuild_attempted_pending=()
 for p in "${rebuild_pending[@]}"; do
-    if [[ "$p" == *-bin ]]; then
-        rebuild_prebuilt+=("$p")
-    elif [[ -n "${REBUILD_ATTEMPTED[$p]:-}" ]]; then
-        rebuild_attempted_pending+=("$p")
-    else
-        rebuild_actionable+=("$p")
-    fi
+    rebuild_is_excluded "$p" || rebuild_actionable+=("$p")
 done
 
-if ((${#rebuild_pending[@]} == 0)); then
-    echo -e "${gray}AUR rebuilds:${reset} ${green}OK${reset}"
-elif ((${#rebuild_actionable[@]} == 0)); then
-    warning_count=$((${#rebuild_prebuilt[@]} + ${#rebuild_attempted_pending[@]}))
-    echo -e "${gray}AUR rebuilds:${reset} ${green}0 actionable${reset}  ${yellow}${warning_count} diagnostic warning(s)${reset}"
-    {
-        echo
-        echo "Post-update rebuild-detector diagnostics:"
-        ((${#rebuild_prebuilt[@]} > 0)) && printf 'prebuilt -bin (not locally relinkable): %s\n' "${rebuild_prebuilt[*]}"
-        ((${#rebuild_attempted_pending[@]} > 0)) && printf 'still flagged after one rebuild this run: %s\n' "${rebuild_attempted_pending[*]}"
-    } >> "$log_path"
+if ((${#rebuild_actionable[@]} == 0)); then
+    echo -e "${gray}AUR rebuilds:${reset} ${green}0 pending${reset}"
 else
-    echo -e "${gray}AUR rebuilds:${reset} ${yellow}${#rebuild_actionable[@]} actionable pending${reset}"
-    {
-        echo
-        echo "Post-update actionable rebuild candidates:"
-        printf '%s\n' "${rebuild_actionable[@]}"
-        ((${#rebuild_prebuilt[@]} > 0)) && printf 'prebuilt -bin warnings: %s\n' "${rebuild_prebuilt[*]}"
-        ((${#rebuild_attempted_pending[@]} > 0)) && printf 'still flagged after one rebuild this run: %s\n' "${rebuild_attempted_pending[*]}"
-    } >> "$log_path"
+    echo -e "${gray}AUR rebuilds:${reset} ${yellow}${#rebuild_actionable[@]} pending${reset}"
+    echo -e "${yellow}Pending rebuilds:${reset} ${orange}${rebuild_actionable[*]}${reset}"
 fi
 
 mapfile -t failed_units_after < <(
@@ -3362,6 +3384,18 @@ if (( ${CONFIG_PENDING_COUNT:-0} == 0 )); then
 else
     echo -e "${gray}Config files pending:${reset} ${yellow}${CONFIG_PENDING_COUNT}${reset}"
 fi
+
+# Notify only when this run installed a newer GNOME version.
+# Compare against the version captured before the update, not upstream GNOME.
+if [[ -n "$gnome_version_before" && -n "$gnome_version_after" &&
+      "$gnome_version_before" != "$gnome_version_after" ]] &&
+   [[ "$(printf '%s\n%s\n' "$gnome_version_before" "$gnome_version_after" | sort -V | tail -n1)" == "$gnome_version_after" ]]; then
+    echo
+    echo -e "${yellow}GNOME updated: ${orange}${gnome_version_before}${yellow} -> ${orange}${gnome_version_after}${reset}"
+fi
+
+# Keep the newest available Manjaro LTS kernel notification at the very end.
+check_newer_manjaro_lts_kernel
 
 #Exit message
 press_any_key_to_exit() (
