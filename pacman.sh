@@ -1661,7 +1661,7 @@ rebuild_aur_if_needed() {
     echo -e "${green}AUR rebuild completed.${reset}"
     return 0
 }
-# ---- Call site: hard gate updates, then rebuild ----
+# ---- Call site: core updates; rebuild runs once after Topgrade ----
 # Capture pre-update state silently. Keep the recovery manifest separate from the update log.
 mapfile -t FAILED_UNITS_BEFORE < <(
     systemctl --failed --no-legend --plain --no-pager 2> /dev/null \
@@ -1714,8 +1714,6 @@ else
     rm -f "$success_tmp" 2> /dev/null || true
     echo -e "${yellow}WARNING: Could not write successful-update timestamp.${reset}"
 fi
-
-rebuild_aur_if_needed || echo -e "${yellow}Rebuild skipped/failed.${reset}"
 
 ((++current_step))
 show_progress $current_step $total_steps
@@ -1789,6 +1787,8 @@ else
     echo -e "${yellow}Topgrade not installed, skipping...${reset}"
 fi
 
+# Final active rebuild pass after both package-update waves.
+rebuild_aur_if_needed || echo -e "${yellow}Rebuild skipped/failed.${reset}"
 
 ((++current_step))
 show_progress $current_step $total_steps
