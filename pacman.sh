@@ -190,7 +190,9 @@ skip == 0 { print }
 
 # Arm exit traps after defining cleanup.
 # Ensures logs and temp files are always finalized safely.
-trap on_exit EXIT INT TERM
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Keep sudo alive during the run (killed by on_exit trap).
 (while sleep 60; do sudo -n -v || exit; done) &
@@ -818,7 +820,7 @@ used_gb=$(awk -v u="$used" 'BEGIN { printf "%.1f", u/1e9 }')
 explicit_count=$(pacman -Qe | wc -l)
 
 echo -e "${gray}AUR:${reset} ${orange}${aur_count}${reset}  ${gray}Extensions:${reset} ${orange}${extensions_count}${reset}  ${gray}Flatpaks:${reset} ${orange}${flatpak_count}${reset}"
-echo -e "${gray}Disk used:${reset} ${orange}${used_gb}GB${reset} (${percent}%$ full)  ${gray}Programs:${reset} ${orange}${explicit_count}${reset}"
+echo -e "${gray}Disk used:${reset} ${orange}${used_gb}GB${reset} (${percent}% full)  ${gray}Programs:${reset} ${orange}${explicit_count}${reset}"
 echo -e "${gray}GNOME:${reset} ${orange}${gnome_version_before}${reset}"
 
 # Run a command with consistent logging and error handling.
@@ -989,7 +991,7 @@ else
     echo -e "${gray}Packages to update (repo):${reset} ${orange}${#repo_up[@]}${reset}"
     printf '%s\n' "${repo_up[@]}" | sed 's/^/  - /'
     total_bytes="$(sudo pacman -Sup --print-format '%s\n' 2> /dev/null | awk '{s+=$1} END{print s+0}')"
-    awk -v b="$total_bytes" -v blue="$blue" -v orange="$orange" -v reset="$reset" 'BEGIN{printf "%sTotal download size (repo):%s %s%.2f MiB%s\n", blue, reset, orange, b/1024/1024, reset}'
+    awk -v b="$total_bytes" -v gray="$gray" -v orange="$orange" -v reset="$reset" 'BEGIN{printf "%sTotal download size (repo):%s %s%.2f MiB%s\n", gray, reset, orange, b/1024/1024, reset}'
 fi
 threshold_bytes=$((300 * 1024 * 1024))
 if ((total_bytes >= threshold_bytes)); then
@@ -1449,11 +1451,9 @@ perform_updates() {
     # ---- Pacman repo update loop (hard gate) ----
     while true; do
         local pacman_tmp_log="/tmp/manjaro/pacman_attempt.log"
+        local pacman_stderr_log="/tmp/manjaro/pacman_stderr.log"
         : > "$pacman_tmp_log"
-
-        local had_pipefail=0
-        set -o | grep -q 'pipefail[[:space:]]*on' && had_pipefail=1
-        set -o pipefail
+        : > "$pacman_stderr_log"
 
         local pacman_log="/var/log/pacman.log"
         local log_start
@@ -1461,24 +1461,35 @@ perform_updates() {
 
         ui_gap
 
-        echo -e "${cyan}Running:${reset} ${orange}sudo pacman -Syyu --noconfirm >&3 2>&4${reset}"
-        sudo pacman -Syyu --noconfirm >&3 2>&4
+        # Preserve Pacman's terminal output while capturing its actual stderr.
+        # Keep the tee descriptor open until Pacman exits, then wait for tee
+        # before classifying errors so no PGP message can be missed.
+        local pacman_stderr_fd pacman_stderr_tee_pid
+        exec {pacman_stderr_fd}> >(tee "$pacman_stderr_log" >&4)
+        pacman_stderr_tee_pid=$!
+        echo -e "${cyan}Running:${reset} ${orange}sudo pacman -Syyu --noconfirm${reset}"
+        sudo pacman -Syyu --noconfirm >&3 2>&"$pacman_stderr_fd"
         local status=$?
+        exec {pacman_stderr_fd}>&-
+        if ! wait "$pacman_stderr_tee_pid"; then
+            echo -e "${yellow}Warning: could not fully capture Pacman stderr; using pacman.log as fallback.${reset}"
+        fi
         if ((status == 0)); then
-            echo -e "${green}Command 'sudo pacman -Syyu --noconfirm >&3 2>&4' completed successfully.${reset}"
+            echo -e "${green}Command 'sudo pacman -Syyu --noconfirm' completed successfully.${reset}"
         else
-            echo -e "${red}Command 'sudo pacman -Syyu --noconfirm >&3 2>&4' failed with exit code ${status}.${reset}"
+            echo -e "${red}Command 'sudo pacman -Syyu --noconfirm' failed with exit code ${status}.${reset}"
         fi
 
-        [[ -r "$pacman_log" ]] || : > "$pacman_tmp_log"
-        tail -n +"$((log_start + 1))" "$pacman_log" > "$pacman_tmp_log" 2> /dev/null
+        # Both the pacman transaction log and the terminal error stream can
+        # carry useful diagnostics. The original terminal output is unchanged.
+        if [[ -r "$pacman_log" ]]; then
+            tail -n +"$((log_start + 1))" "$pacman_log" > "$pacman_tmp_log" 2> /dev/null
+        fi
+        cat "$pacman_stderr_log" >> "$pacman_tmp_log"
         cat "$pacman_tmp_log" >> "$log_path"
         if ((status == 0)); then
-            ((had_pipefail == 0)) && set +o pipefail
             break
         fi
-
-        ((had_pipefail == 0)) && set +o pipefail
 
         # ---- Failure classification ----
         if grep -qiE '(signature.*(could not be verified|invalid|unknown|revoked|failed)|invalid.*signature|failed to verify signature|keyring|gpgme|gpg:|public key|unknown trust|marginal trust|trust database|expired key|revoked key)' "$pacman_tmp_log"; then
@@ -2554,38 +2565,167 @@ cleanup_flatpak_remotes user
 cleanup_flatpak_remotes system
 ui_gap
 
-# Cleaning unwanted Manjaro Gnome extensions
-echo -e "${cyan}Checking for unwanted Manjaro Gnome extensions...${reset}"
+# Cleaning unwanted Manjaro GNOME extensions and obsolete settings
+printf '%b\n' "${cyan}Checking Manjaro GNOME extensions...${reset}"
 
-mapfile -t unwanted_exts < <(
-    find /usr/share/gnome-shell/extensions/ \
-        -mindepth 1 -maxdepth 1 -type d \
-        ! \( \
-        -name 'argos@pew.worldwidemann.com' -o \
-        -name 'pamac-updates@manjaro.org' -o \
-        -iname '*argos*' -o \
-        -iname '*pamac*' \
-        \)
-)
+ext_pkg='gnome-shell-extensions'
+pamac_tray='/usr/share/gnome-shell/extensions/pamac-updates@manjaro.org/extension.js'
 
-if [[ ${#unwanted_exts[@]} -eq 0 ]]; then
-    echo -e "${green}No unwanted system Gnome extensions found.${reset}"
+if ! pacman -Qq "$ext_pkg" >/dev/null 2>&1; then
+    printf '%b\n' "${green}${ext_pkg} is not installed.${reset}"
 else
-    echo -e "${yellow}Additional system GNOME extensions found:${reset}"
-    printf '  %s\n' "${unwanted_exts[@]}"
-    echo -ne "${yellow}Delete these system GNOME extensions? (y)es or any other key to keep: ${reset}"
-    read -r delete_system_exts
-    if [[ "${delete_system_exts,,}" == "y" || "${delete_system_exts,,}" == "yes" ]]; then
-        if sudo rm -rf -- "${unwanted_exts[@]}"; then
-            echo -e "${green}Unwanted system GNOME extensions deleted.${reset}"
+    required_by=$(LC_ALL=C pacman -Qi "$ext_pkg" | sed -n 's/^Required By[[:space:]]*:[[:space:]]*//p')
+    if [[ "$required_by" != 'None' ]]; then
+        printf '%b\n' "${yellow}${ext_pkg} is required by: ${required_by:-unknown}. Keeping it.${reset}"
+    elif pacman -Qq pamac-gtk >/dev/null 2>&1 &&
+         { [[ ! -f "$pamac_tray" ]] || [[ $(pacman -Qqo "$pamac_tray" 2>/dev/null) != pamac-gtk ]]; }; then
+        printf '%b\n' "${red}Pamac tray extension is missing or not owned by pamac-gtk. Skipping removal.${reset}"
+    elif removal_plan=$(LC_ALL=C pacman -R --print --print-format '%n' "$ext_pkg" 2>&1) &&
+         [[ "$removal_plan" == "$ext_pkg" ]]; then
+        printf '%b' "${yellow}Remove ${ext_pkg} using Pacman? (y)es or any other key to keep: ${reset}"
+        read -r remove_ext_pkg || remove_ext_pkg=''
+        if [[ "${remove_ext_pkg,,}" == 'y' || "${remove_ext_pkg,,}" == 'yes' ]]; then
+            if sudo pacman -R --noconfirm "$ext_pkg"; then
+                if [[ ! -f "$pamac_tray" ]] && pacman -Qq pamac-gtk >/dev/null 2>&1; then
+                    printf '%b\n' "${red}Warning: Pamac tray extension is missing after removal!${reset}"
+                else
+                    printf '%b\n' "${green}${ext_pkg} removed; Pamac tray unaffected.${reset}"
+                fi
+            else
+                printf '%b\n' "${red}Failed to remove ${ext_pkg}.${reset}"
+            fi
         else
-            echo -e "${red}Failed to delete unwanted system GNOME extensions, continuing...${reset}"
+            printf '%b\n' "${yellow}${ext_pkg} kept by user choice.${reset}"
         fi
     else
-        echo -e "${yellow}System GNOME extensions kept by user choice.${reset}"
+        printf '%b\n' "${yellow}Package removal is not safe: ${removal_plan:-dependency check failed}.${reset}"
     fi
 fi
 
+# Remove obsolete GNOME Shell extension UUIDs and their dconf settings.
+# Python stdlib is used to read GSettings lists and extension GSchema XML files.
+printf '%b\n' "${cyan}Checking obsolete GNOME extension settings...${reset}"
+if ! command -v python3 >/dev/null 2>&1 ||
+   ! command -v dconf >/dev/null 2>&1 ||
+   ! command -v gnome-extensions >/dev/null 2>&1; then
+    printf '%b\n' "${yellow}Required tools unavailable; skipping GNOME settings cleanup.${reset}"
+else
+    if ! python3 - <<'PY'
+import ast
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+ROOT = '/org/gnome/shell/extensions/'
+
+def run(*args):
+    return subprocess.run(args, check=True, text=True, capture_output=True).stdout.strip()
+
+try:
+    shell_uuids = set(run('gnome-extensions', 'list').splitlines())
+    data_dirs = [os.environ.get('XDG_DATA_HOME') or str(Path.home() / '.local/share')]
+    data_dirs += (os.environ.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')
+    ext_roots = [Path(x) / 'gnome-shell/extensions' for x in data_dirs if x]
+
+    # Filesystem check also protects extensions not yet registered by the running Shell.
+    installed = set()
+    ext_dirs = []
+    for root in ext_roots:
+        if root.is_dir():
+            for p in root.iterdir():
+                if p.is_dir() and (p / 'metadata.json').is_file():
+                    installed.add(p.name)
+                    ext_dirs.append(p)
+    if not shell_uuids and not installed:
+        raise RuntimeError('Cannot establish an installed-extension inventory')
+    installed.update(shell_uuids)  # Fail safe if GNOME uses a non-standard location.
+
+    # Preserve dconf directories used by installed extensions, even if their
+    # GSettings directory name differs from their extension UUID.
+    protected = set()
+    schema_files = [x for p in ext_dirs for x in (p / 'schemas').glob('*.gschema.xml')]
+    for base in data_dirs:
+        if base:
+            schema_files.extend((Path(base) / 'glib-2.0/schemas').glob('*.gschema.xml'))
+    for xml in schema_files:
+        try:
+            tree = ET.parse(xml)
+        except (ET.ParseError, OSError) as exc:
+            raise RuntimeError(f'Cannot inspect {xml}: {exc}') from exc
+        for node in tree.iter('schema'):
+            path = node.get('path', '')
+            if path.startswith(ROOT):
+                protected.add(path[len(ROOT):].split('/', 1)[0])
+
+    # Fallback for extensions with custom paths but no accessible schema XML.
+    def norm(name):
+        return re.sub(r'[^a-z0-9]', '', name.lower())
+
+    for uuid in installed:
+        protected.add(uuid.split('@', 1)[0])
+
+    old_lists = {}
+    stale_uuids = {}
+    for key in ('enabled-extensions', 'disabled-extensions'):
+        value = run('gsettings', 'get', 'org.gnome.shell', key)
+        if value.startswith('@as '):
+            value = value[4:]
+        old = ast.literal_eval(value)
+        if not isinstance(old, list) or not all(isinstance(x, str) for x in old):
+            raise ValueError(f'Unexpected GSettings format: {key}')
+        old_lists[key] = old
+        stale_uuids[key] = [x for x in old if x not in installed]
+
+    dirs = [x[:-1] for x in run('dconf', 'list', ROOT).splitlines() if x.endswith('/')]
+    obsolete_dirs = [d for d in dirs if d not in protected and not any(
+        norm(d) == norm(u.split('@', 1)[0]) or
+        (len(norm(d)) >= 6 and norm(u.split('@', 1)[0]).startswith(norm(d))) or
+        (len(norm(u.split('@', 1)[0])) >= 6 and norm(d).startswith(norm(u.split('@', 1)[0])))
+        for u in installed)]
+
+    if not obsolete_dirs and not any(stale_uuids.values()):
+        print('No obsolete GNOME extension settings found.')
+        sys.exit(0)
+
+    print(f'Installed extensions: {len(installed)} (GNOME Shell reports {len(shell_uuids)}).')
+    for key, uuids in stale_uuids.items():
+        if uuids:
+            print(f'Obsolete {key} entries ({len(uuids)}):')
+            for uuid in uuids:
+                print('  ' + uuid)
+    if obsolete_dirs:
+        print('Potentially obsolete dconf directories (review before removing):')
+        for name in obsolete_dirs:
+            print('  ' + ROOT + name + '/')
+    print('Clean these entries? (y)es or any other key to keep: ', end='', flush=True)
+    try:
+        with open('/dev/tty', encoding='utf-8') as tty:
+            choice = tty.readline().strip().lower()
+    except OSError:
+        choice = ''
+    if choice not in ('y', 'yes'):
+        print('GNOME settings kept by user choice.')
+        sys.exit(0)
+
+    for key, uuids in stale_uuids.items():
+        if uuids:
+            kept = [x for x in old_lists[key] if x in installed]
+            run('gsettings', 'set', 'org.gnome.shell', key, repr(kept))
+            print(f'Cleaned {len(uuids)} obsolete {key} entries.')
+    for name in obsolete_dirs:
+        run('dconf', 'reset', '-f', ROOT + name + '/')
+        print('Removed dconf: ' + ROOT + name + '/')
+except Exception as exc:
+    print(f'GNOME settings cleanup skipped or interrupted: {exc}', file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+        printf '%b\n' "${yellow}GNOME settings cleanup could not finish; review the messages above.${reset}"
+    fi
+fi
 
 # Restore custom Pamac tray icons after package/extension updates.
 patch_pamac_tray_icons() {
@@ -3401,7 +3541,7 @@ check_newer_manjaro_lts_kernel
 press_any_key_to_exit() (
     exec < /dev/tty > /dev/tty 2> /dev/tty || exit 0 # no TTY => don't pause
 
-    local colors=("$cyan" "$red" "$yellow" "$orange" "$green" "$purple" "$blue")
+    local colors=("$cyan" "$red" "$yellow" "$orange" "$green" "$purple" "$gray")
     local msg="Press any key to Exit"
     local delay="0.20"
 
