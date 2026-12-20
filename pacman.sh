@@ -915,7 +915,7 @@ if [[ -f "$MIRRORLIST" ]]; then
 fi
 if [[ "$refresh_mirrors" == true ]]; then
     while true; do
-        if run_command sudo pacman-mirrors --fasttrack 10 --api --protocols all --set-branch stable; then
+        if run_command sudo pacman-mirrors --fasttrack 20 --api --protocols all --set-branch stable; then
             MIRRORLIST="/etc/pacman.d/mirrorlist"
             mirror_count=$(grep -c '^Server *= *' "$MIRRORLIST")
             echo -e "${gray}Mirrors saved:${reset} ${orange}$mirror_count${reset}"
@@ -923,7 +923,7 @@ if [[ "$refresh_mirrors" == true ]]; then
                 break
             else
                 if [[ -z "${mirror_prompt_shown:-}" ]]; then
-                    echo -ne "${yellow}Synced mirrors are less than 6.  (o)pen Manjaro status of mirrors page, or any other key to continue: ${reset}"
+                    echo -ne "${yellow}Saved mirrors are less than 6.  (o)pen Manjaro status of mirrors page, or any other key to continue: ${reset}"
                     read -r open_status
                     if [[ "${open_status,,}" == "o" ]]; then
                         xdg-open "https://repo.manjaro.org/" > /dev/null 2>&1 &
@@ -978,29 +978,197 @@ ui_gap
 echo -e "${purple}$(printf '%*s' 48 '' | tr ' ' '-') Packages updates $(printf '%*s' 49 '' | tr ' ' '-')${reset}"
 ui_gap
 
-# Dry run to check imminent updates volume
-echo -e "${cyan}Checking real update size (dry run)...${reset}"
-prompt_for_db_lock_resolution
-sudo pacman -Syy --noconfirm > /dev/null
-mapfile -t repo_up < <(pacman -Qu 2> /dev/null)
-total_bytes=0
-if ((${#repo_up[@]} == 0)); then
-    echo -e "${gray}Packages to update (repo):${reset} ${orange}0${reset}"
-    echo -e "${gray}Total download size (repo):${reset} ${orange}0.00 MiB${reset}"
-else
-    echo -e "${gray}Packages to update (repo):${reset} ${orange}${#repo_up[@]}${reset}"
-    printf '%s\n' "${repo_up[@]}" | sed 's/^/  - /'
-    total_bytes="$(sudo pacman -Sup --print-format '%s\n' 2> /dev/null | awk '{s+=$1} END{print s+0}')"
-    awk -v b="$total_bytes" -v gray="$gray" -v orange="$orange" -v reset="$reset" 'BEGIN{printf "%sTotal download size (repo):%s %s%.2f MiB%s\n", gray, reset, orange, b/1024/1024, reset}'
-fi
-threshold_bytes=$((300 * 1024 * 1024))
-if ((total_bytes >= threshold_bytes)); then
-    echo -ne "${yellow}Proceed with the update? (n)o or any other key: ${reset}"
-    read -rp "" update
-    if [[ "${update,,}" = "n" ]]; then
-        exit
+# Shared recovery state for the initial database refresh and the repo transaction.
+# One automatic Fasttrack retry per script run; manual refresh remains available.
+repo_auto_refresh_used=false
+repo_needs_preflight=true
+
+refresh_repo_mirrors() {
+    local count
+    repo_needs_preflight=true
+    if ! run_command sudo pacman-mirrors --fasttrack 20 --api --protocols all --set-branch stable; then
+        echo -e "${red}Mirror refresh failed.${reset}"
+        return 1
     fi
-fi
+    count=$(grep -c '^Server *= *' "$MIRRORLIST" 2>/dev/null) || true
+    count=${count:-0}
+    echo -e "${gray}Mirrors saved:${reset} ${orange}$count${reset}"
+    if ((count < 6)); then
+        echo -e "${yellow}Mirror count too low; automatic retry stopped.${reset}"
+        return 1
+    fi
+    return 0
+}
+
+# Classify actual diagnostic lines, not package names or command-line arguments.
+# A missing keyring package download is a mirror error, not a PGP error.
+repo_failure_kind() {
+    local diagnostics="$1"
+    local download_pattern='failed retrieving file|failed to retrieve some files|failed to retrieve files|the requested URL returned error: (404|503)|connection timed out|operation timed out|could not resolve host|failed to connect to|connection reset by peer|SSL connect error|transfer closed with outstanding read data|download library error'
+    local pgp_pattern='signature.*(could not be verified|invalid|unknown|revoked|failed)|invalid.*signature|failed to verify signature|PGP signature|keyring.*(not writable|not found|corrupt|invalid|not initialized)|gpgme|gpg:|public key|unknown trust|marginal trust|trust database|expired key|revoked key'
+    if grep -viE "$download_pattern" "$diagnostics" | grep -qiE "$pgp_pattern"; then
+        printf '%s\n' pgp
+    elif grep -qiE "$download_pattern" "$diagnostics"; then
+        printf '%s\n' mirror
+    else
+        printf '%s\n' other
+    fi
+}
+
+# Return success only when the user/automatic recovery wants another attempt.
+# Any mirror or database change invalidates the previous dry run.
+recover_repo_failure() {
+    local diagnostics="$1" kind ans
+    kind=$(repo_failure_kind "$diagnostics")
+    if [[ "$kind" == pgp ]]; then
+        echo -e "${red}PGP / signature error detected.${reset}"
+        echo -e "${yellow}Choose recovery action:${reset}"
+        echo "  [r] Refresh keyring (non-destructive)"
+        echo "  [n] Nuke keyring and rebuild"
+        echo "  [e] Exit"
+        read -rp "> " ans || return 1
+        case "${ans,,}" in
+            r)
+                echo -e "${cyan}Refreshing keyring...${reset}"
+                repo_needs_preflight=true
+                sudo pacman -Syy --noconfirm archlinux-keyring manjaro-keyring || true
+                sudo pacman-key --refresh-keys || true
+                return 0
+                ;;
+            n)
+                echo -e "${yellow}Nuking keyring and rebuilding...${reset}"
+                sudo rm -rf /etc/pacman.d/gnupg
+                sudo pacman-key --init
+                sudo pacman-key --populate archlinux manjaro
+                return 0
+                ;;
+            e) echo -e "${red}Aborting.${reset}"; return 1 ;;
+            *) echo -e "${red}Invalid choice. Aborting.${reset}"; return 1 ;;
+        esac
+    fi
+
+    if [[ "$kind" == mirror ]]; then
+        echo -e "${red}Mirror / download error detected.${reset}"
+        if [[ "$repo_auto_refresh_used" == false ]]; then
+            repo_auto_refresh_used=true
+            echo -e "${cyan}Trying one automatic Fasttrack refresh and retry...${reset}"
+            if refresh_repo_mirrors; then
+                return 0
+            fi
+        fi
+    else
+        echo -e "${red}Pacman failed (non-PGP error).${reset}"
+    fi
+
+    while true; do
+        echo -e "${yellow}Choose action:${reset}"
+        echo "  [r] Retry"
+        echo "  [m] Refresh mirrors and retry"
+        echo "  [e] Exit"
+        read -rp "> " ans || return 1
+        case "${ans,,}" in
+            r) return 0 ;;
+            m) if refresh_repo_mirrors; then return 0; fi ;;
+            e) return 1 ;;
+            *) echo -e "${yellow}Invalid choice. Please answer r, m or e.${reset}" ;;
+        esac
+    done
+}
+
+# Refresh databases and preview the transaction before any repo upgrade.
+# Re-run this gate after recovery changes the mirrorlist or databases.
+repo_preflight() {
+    local diagnostics="/tmp/manjaro/repo_preflight.err"
+    local updates plan total_bytes planned_count query_status update
+    local threshold_bytes=$((300 * 1024 * 1024))
+    local -a repo_up=()
+    repo_needs_preflight=true
+    while true; do
+        ui_gap
+        echo -e "${cyan}Checking real update size (dry run)...${reset}"
+        prompt_for_db_lock_resolution
+        : > "$diagnostics"
+        if ! sudo env LC_ALL=C pacman -Syy --noconfirm > /dev/null 2> "$diagnostics"; then
+            cat "$diagnostics"
+            echo -e "${red}Repository database refresh failed.${reset}"
+            recover_repo_failure "$diagnostics" || return 1
+            continue
+        fi
+        [[ ! -s "$diagnostics" ]] || cat "$diagnostics"
+
+        updates=$(LC_ALL=C pacman -Qu 2> "$diagnostics")
+        query_status=$?
+        # Pacman may return 1 with no output when there are no upgrades.
+        if ((query_status != 0)) && ! { ((query_status == 1)) && [[ -z "$updates" && ! -s "$diagnostics" ]]; }; then
+            cat "$diagnostics"
+            echo -e "${red}Could not list repo updates.${reset}"
+            recover_repo_failure "$diagnostics" || return 1
+            continue
+        fi
+        [[ ! -s "$diagnostics" ]] || cat "$diagnostics"
+        repo_up=()
+        [[ -z "$updates" ]] || mapfile -t repo_up <<< "$updates"
+
+        # Always resolve the full transaction, including replacements/new dependencies.
+        # Tagged numeric output prevents unrelated text from affecting the byte count.
+        if ! plan=$(sudo env LC_ALL=C pacman -Sup --noconfirm --print-format 'PLAN:%n %v %s' 2> "$diagnostics"); then
+            cat "$diagnostics"
+            echo -e "${red}Could not calculate repo update size.${reset}"
+            recover_repo_failure "$diagnostics" || return 1
+            continue
+        fi
+        [[ ! -s "$diagnostics" ]] || cat "$diagnostics"
+        if ! read -r planned_count total_bytes <<< "$(awk '
+            /^PLAN:/ {
+                if (NF != 3 || $3 !~ /^[0-9]+$/) { bad=1; next }
+                n++; s+=$3
+            }
+            END { if (bad) exit 1; printf "%d %.0f\n", n, s }
+        ' <<< "$plan")" || [[ ! "$planned_count" =~ ^[0-9]+$ || ! "$total_bytes" =~ ^[0-9]+$ ]]; then
+            echo -e "${red}Invalid repo transaction size output.${reset}"
+            : > "$diagnostics"
+            recover_repo_failure "$diagnostics" || return 1
+            continue
+        fi
+        if ((planned_count == 0 && ${#repo_up[@]} > 0)) && grep -qvE '\[ignored\][[:space:]]*$' <<< "$updates"; then
+            echo -e "${red}No transaction targets returned for available repo updates.${reset}"
+            : > "$diagnostics"
+            recover_repo_failure "$diagnostics" || return 1
+            continue
+        fi
+
+        echo -e "${gray}Packages to update (repo):${reset} ${orange}${#repo_up[@]}${reset}"
+        if ((${#repo_up[@]})); then
+            printf '%s\n' "${repo_up[@]}" | sed 's/^/  - /'
+        fi
+        if ((planned_count != ${#repo_up[@]})); then
+            echo -e "${gray}Full transaction targets (including replacements/dependencies):${reset} ${orange}${planned_count}${reset}"
+            printf '%s\n' "$plan" | awk '/^PLAN:/ {sub(/^PLAN:/,"",$1); print "  - " $1 " " $2}'
+        fi
+        awk -v b="$total_bytes" -v gray="$gray" -v orange="$orange" -v reset="$reset" 'BEGIN{printf "%sTotal download size (repo):%s %s%.2f MiB%s\n", gray, reset, orange, b/1024/1024, reset}'
+        if ((total_bytes >= threshold_bytes)); then
+            echo -ne "${yellow}Proceed with the update? (n)o or any other key: ${reset}"
+            read -rp "" update || return 1
+            [[ "${update,,}" != "n" ]] || return 1
+        fi
+        repo_needs_preflight=false
+        return 0
+    done
+}
+
+repo_preflight || exit 1
+
+# Resolve a package name against the synced Manjaro repository index.
+# Only a whole package-name match counts; loose substring matching gives false positives.
+repo_exact_package_name() {
+    local wanted="$1"
+    local repo_file="${2:-/tmp/manjaro/repo_pkgs.txt}"
+    [[ -n "$wanted" && -f "$repo_file" ]] || return 1
+    LC_ALL=C awk -v wanted="$wanted" '
+        tolower($0) == tolower(wanted) { print; found=1; exit }
+        END { if (!found) exit 1 }
+    ' "$repo_file"
+}
 
 # Helper function: replace_aur_with_repo.
 replace_aur_with_repo() {
@@ -1115,14 +1283,15 @@ replace_aur_with_repo() {
                 fi
             done
 
-            if [[ " ${repo_pkgs[*]} " == *" $base "* ]]; then
-                echo -e "${cyan}Exact repo match:${reset} ${orange}${aur}${reset} -> ${orange}${base}${reset}" > /dev/tty
+            local exact_repo_pkg
+            if exact_repo_pkg="$(repo_exact_package_name "$base")"; then
+                echo -e "${cyan}Exact repo match:${reset} ${orange}${aur}${reset} -> ${orange}${exact_repo_pkg}${reset}" > /dev/tty
                 local choice
                 while true; do
                     echo -ne "${yellow}[1] Replace  [0] Skip  [x] Exclude permanently (Enter=1): ${reset}" > /dev/tty
                     read -r choice < /dev/tty || return 1
                     case "${choice,,}" in
-                        1 | "") to_replace+=("$aur|$base"); break ;;
+                        1 | "") to_replace+=("$aur|$exact_repo_pkg"); break ;;
                         0) break ;;
                         x) add_to_exclude_file "$aur"; break ;;
                         *) echo -e "${yellow}Invalid choice. Try again.${reset}" > /dev/tty ;;
@@ -1203,6 +1372,31 @@ replace_aur_with_repo() {
     return 0
 }
 
+# Use the same Flatpak-to-package name normalization for prompts and summary.
+flatpak_repo_basename() {
+    local appid="$1"
+    local last="${appid##*.}"
+    local base="$last"
+    case "$last" in
+        Client | client | Desktop | desktop | App | app)
+            local prev="${appid%.*}"
+            base="${prev##*.}"
+            ;;
+    esac
+    local suf
+    local -a suffixes=(
+        "-git" "-bin" "-vcs" "-aur" "-devel" "-nightly" "-wayland" "-stable" "-legacy"
+        "-nox" "-gtk2" "-gtk3" "-gtk4" "-qt4" "-qt5" "-qt6" "-beta" "-alpha"
+    )
+    for suf in "${suffixes[@]}"; do
+        if [[ "$base" == *"$suf" ]]; then
+            base="${base%"$suf"}"
+            break
+        fi
+    done
+    printf '%s\n' "$base"
+}
+
 # Helper function: replace_flatpaks_with_repo.
 replace_flatpaks_with_repo() {
     ui_gap
@@ -1217,12 +1411,6 @@ replace_flatpaks_with_repo() {
         [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
         excluded["$line"]=1
     done < "$exclude_file"
-
-    local default_suffixes=(
-        "-git" "-bin" "-vcs" "-aur" "-devel" "-nightly" "-wayland" "-stable" "-legacy"
-        "-nox" "-gtk2" "-gtk3" "-gtk4" "-qt4" "-qt5" "-qt6" "-beta" "-alpha"
-    )
-    local suffixes=("${default_suffixes[@]}")
 
     if [[ ! -f /tmp/manjaro/repo_pkgs.txt ]]; then
         echo -e "${red}Repo package list file /tmp/manjaro/repo_pkgs.txt not found! Run pacman -Sl to generate it.${reset}"
@@ -1249,26 +1437,6 @@ replace_flatpaks_with_repo() {
             printf '%s\n' "$appid" >> "$exclude_file"
         fi
         excluded["$appid"]=1
-    }
-
-    fp_flatpak_base_from_appid() {
-        local appid="$1"
-        local last="${appid##*.}"
-        local base="$last"
-        case "$last" in
-            Client | client | Desktop | desktop | App | app)
-                local prev="${appid%.*}"
-                base="${prev##*.}"
-                ;;
-        esac
-        local suf
-        for suf in "${suffixes[@]}"; do
-            if [[ "$base" == *"$suf" ]]; then
-                base="${base%"$suf"}"
-                break
-            fi
-        done
-        printf '%s' "$base"
     }
 
     fp_fuzzy_match() {
@@ -1334,16 +1502,17 @@ replace_flatpaks_with_repo() {
                 continue
             fi
 
-            base="$(fp_flatpak_base_from_appid "$appid")"
+            base="$(flatpak_repo_basename "$appid")"
 
-            if [[ " ${repo_pkgs[*]} " == *" $base "* ]]; then
-                echo -e "${cyan}Exact repo match:${reset} ${orange}${appid}${reset} -> ${orange}${base}${reset}" > /dev/tty
+            local exact_repo_pkg
+            if exact_repo_pkg="$(repo_exact_package_name "$base")"; then
+                echo -e "${cyan}Exact repo match:${reset} ${orange}${appid}${reset} -> ${orange}${exact_repo_pkg}${reset}" > /dev/tty
                 local choice
                 while true; do
                     echo -ne "${yellow}[1] Replace  [0] Skip  [x] Exclude permanently (Enter=1): ${reset}" > /dev/tty
                     read -r choice < /dev/tty || return 1
                     case "${choice,,}" in
-                        1 | "") to_replace+=("$appid|$origin|$install|$base"); break ;;
+                        1 | "") to_replace+=("$appid|$origin|$install|$exact_repo_pkg"); break ;;
                         0) break ;;
                         x) fp_add_to_exclude_file "$appid"; break ;;
                         *) echo -e "${yellow}Invalid choice. Try again.${reset}" > /dev/tty ;;
@@ -1446,10 +1615,12 @@ replace_flatpaks_with_repo() {
 
 # Orchestrate the full update flow across pacman, AUR, and Flatpak.
 perform_updates() {
-    prompt_for_db_lock_resolution
-
     # ---- Pacman repo update loop (hard gate) ----
     while true; do
+        if [[ "$repo_needs_preflight" == true ]]; then
+            repo_preflight || return 1
+        fi
+        prompt_for_db_lock_resolution
         local pacman_tmp_log="/tmp/manjaro/pacman_attempt.log"
         local pacman_stderr_log="/tmp/manjaro/pacman_stderr.log"
         : > "$pacman_tmp_log"
@@ -1467,17 +1638,17 @@ perform_updates() {
         local pacman_stderr_fd pacman_stderr_tee_pid
         exec {pacman_stderr_fd}> >(tee "$pacman_stderr_log" >&4)
         pacman_stderr_tee_pid=$!
-        echo -e "${cyan}Running:${reset} ${orange}sudo pacman -Syyu --noconfirm${reset}"
-        sudo pacman -Syyu --noconfirm >&3 2>&"$pacman_stderr_fd"
+        echo -e "${cyan}Running:${reset} ${orange}sudo pacman -Su --noconfirm${reset}"
+        sudo env LC_ALL=C pacman -Su --noconfirm >&3 2>&"$pacman_stderr_fd"
         local status=$?
         exec {pacman_stderr_fd}>&-
         if ! wait "$pacman_stderr_tee_pid"; then
             echo -e "${yellow}Warning: could not fully capture Pacman stderr; using pacman.log as fallback.${reset}"
         fi
         if ((status == 0)); then
-            echo -e "${green}Command 'sudo pacman -Syyu --noconfirm' completed successfully.${reset}"
+            echo -e "${green}Command 'sudo pacman -Su --noconfirm' completed successfully.${reset}"
         else
-            echo -e "${red}Command 'sudo pacman -Syyu --noconfirm' failed with exit code ${status}.${reset}"
+            echo -e "${red}Command 'sudo pacman -Su --noconfirm' failed with exit code ${status}.${reset}"
         fi
 
         # Both the pacman transaction log and the terminal error stream can
@@ -1492,51 +1663,11 @@ perform_updates() {
         fi
 
         # ---- Failure classification ----
-        if grep -qiE '(signature.*(could not be verified|invalid|unknown|revoked|failed)|invalid.*signature|failed to verify signature|keyring|gpgme|gpg:|public key|unknown trust|marginal trust|trust database|expired key|revoked key)' "$pacman_tmp_log"; then
-            echo -e "${red}PGP / signature error detected.${reset}"
-            echo -e "${yellow}Choose recovery action:${reset}"
-            echo "  [r] Refresh keyring (non-destructive)"
-            echo "  [n] Nuke keyring and rebuild"
-            echo "  [e] Exit"
-            read -rp "> " ans
-            case "${ans,,}" in
-                r)
-                    echo -e "${cyan}Refreshing keyring...${reset}"
-                    sudo pacman -Syy --noconfirm archlinux-keyring manjaro-keyring || true
-                    sudo pacman-key --refresh-keys || true
-                    continue
-                    ;;
-                n)
-                    echo -e "${yellow}Nuking keyring and rebuilding...${reset}"
-                    sudo rm -rf /etc/pacman.d/gnupg
-                    sudo pacman-key --init
-                    sudo pacman-key --populate archlinux manjaro
-                    continue
-                    ;;
-                e)
-                    echo -e "${red}Aborting.${reset}"
-                    return 1
-                    ;;
-                *)
-                    echo -e "${red}Invalid choice. Aborting.${reset}"
-                    return 1
-                    ;;
-            esac
-        else
-            echo -e "${red}Pacman failed (non-PGP error).${reset}"
-            echo -e "${yellow}Choose action:${reset}"
-            echo "  [r] Retry"
-            echo "  [e] Exit"
-            read -rp "> " ans
-            case "${ans,,}" in
-                r) continue ;;
-                e) return 1 ;;
-                *)
-                    echo -e "${red}Invalid choice. Exiting.${reset}"
-                    return 1
-                    ;;
-            esac
-        fi
+        # Prefer Pacman's actual stderr; fall back to the transaction log only
+        # when stderr was empty. Do not refresh databases on a plain retry.
+        local diagnostics="$pacman_stderr_log"
+        [[ -s "$diagnostics" ]] || diagnostics="$pacman_tmp_log"
+        recover_repo_failure "$diagnostics" || return 1
     done
 
     # ---- Repo package list (warning only) ----
@@ -1757,7 +1888,7 @@ fi
     # 2. Topgrade AUTO για όλα εκτός firmware
     set -o pipefail
 
-topgrade \
+TOPGRADE_SKIP_BRKC_NOTIFY=true topgrade \
     --yes \
     --disable firmware config_update \
     --notify-end never \
@@ -1944,7 +2075,7 @@ review_leaf_packages() {
 review_leaf_packages
 
 
-# Wait rather than skipping pacman cache cleanup when another package manager is active.
+# Wait rather than skipping package cache cleanup when another package manager is active.
 # A stale db.lck is handled by the existing interactive lock-resolution guard.
 pacman_cache_manager_running() {
     command -v pgrep >/dev/null 2>&1 &&
@@ -1973,7 +2104,7 @@ wait_for_pacman_cache_access() {
     done
 }
 
-# pacman -Scc cannot remove leftover download-* directories itself.
+# yay -Scc cleans both pacman and AUR caches; pacman cannot remove leftover download-* directories itself.
 # Remove only empty temporary directories; never force-delete the cache.
 # Retry after lock contention, and require explicit retry/abort on other failures.
 while true; do
@@ -1986,7 +2117,7 @@ while true; do
         fi
     fi
 
-    if run_command sudo pacman -Scc --noconfirm; then
+    if run_command bash -c "yes | yay -Scc"; then
         break
     fi
 
@@ -1997,7 +2128,7 @@ while true; do
     fi
 
     while true; do
-        echo -ne "${yellow}Pacman cache cleanup failed. (r)etry or (e)xit update: ${reset}"
+        echo -ne "${yellow}Package cache cleanup failed. (r)etry or (e)xit update: ${reset}"
         if ! read -r cache_choice < /dev/tty; then
             echo -e "${red}No input available; cache cleanup unresolved. Exiting.${reset}"
             exit 1
@@ -2511,59 +2642,6 @@ else
 fi
 
 ui_gap
-echo -e "${cyan}Checking Flatpak remotes for unused entries...${reset}"
-
-# Helper function: cleanup_flatpak_remotes.
-cleanup_flatpak_remotes() {
-    local scope="$1" # "user" or "system"
-    local list_cmd remote_del_cmd
-    if [[ "$scope" == "user" ]]; then
-        list_cmd=(flatpak --user)
-        remote_del_cmd=(flatpak --user remote-delete --force)
-    else
-        list_cmd=(sudo flatpak --system)
-        remote_del_cmd=(sudo flatpak --system remote-delete --force)
-    fi
-    mapfile -t all_remotes < <("${list_cmd[@]}" remote-list --columns=name 2> /dev/null | sort -u)
-    mapfile -t used_origins < <("${list_cmd[@]}" list --app --columns=origin 2> /dev/null | sort -u)
-    if ((${#all_remotes[@]} == 0)); then
-        echo -e "${green}No ${scope} Flatpak remotes found.${reset}"
-        return 0
-    fi
-    declare -A used=()
-    for o in "${used_origins[@]}"; do
-        [[ -n "$o" ]] && used["$o"]=1
-    done
-    unused=()
-    for r in "${all_remotes[@]}"; do
-        [[ -n "$r" ]] || continue
-        if [[ -z "${used[$r]:-}" ]]; then
-            unused+=("$r")
-        fi
-    done
-    if ((${#unused[@]} == 0)); then
-        echo -e "${green}No unused ${scope} Flatpak remotes detected.${reset}"
-        return 0
-    fi
-    echo -e "${yellow}Unused ${scope} Flatpak remotes:${reset}"
-    printf '%s\n' "${unused[@]}"
-    echo -ne "${yellow}Remove these remotes? (y)es or any other key to skip: ${reset}"
-    read -r ans
-    if [[ "${ans,,}" != "y" ]]; then
-        echo -e "${yellow}Skipping ${scope} remotes cleanup.${reset}"
-        return 0
-    fi
-    for r in "${unused[@]}"; do
-        echo -e "${cyan}Removing ${scope} remote: ${orange}${r}${reset}"
-        if ! "${remote_del_cmd[@]}" "$r"; then
-            echo -e "${red}Failed to remove remote: ${r}${reset}"
-        fi
-    done
-    echo -e "${green}${scope} remotes cleanup done.${reset}"
-}
-cleanup_flatpak_remotes user
-cleanup_flatpak_remotes system
-ui_gap
 
 # Cleaning unwanted Manjaro GNOME extensions and obsolete settings
 printf '%b\n' "${cyan}Checking Manjaro GNOME extensions...${reset}"
@@ -2878,118 +2956,179 @@ ui_gap
 echo -e "${cyan}Checking orphaned app configs...${reset}"
 
 # Clean Home folder leftovers
-normalize_key() { tr '[:upper:]' '[:lower:]' <<< "$1" | sed 's/[^a-z0-9]//g'; }
-EXCLUDE_FILE="$HOME/.orphaned_home_apps.exclude"
-touch "$EXCLUDE_FILE"
-chmod 600 "$EXCLUDE_FILE"
-declare -A EXCLUDED_PATHS=()
-while IFS= read -r line; do
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-    EXCLUDED_PATHS["$line"]=1
-done < "$EXCLUDE_FILE"
+# Shared orphan matching policy (keep identical in Update and Maintenance).
+# Match complete normalized names or complete package-name components, never
+# arbitrary substrings: e.g. uad must not match libquadmath.
+: "${ORPHAN_FUZZY:=1}"
+ORPHAN_KEEP_BASENAMES=("Trash" "dconf" "gtk-3.0" "gtk-4.0" "fontconfig" "pulse" "pipewire" "codex-runtimes" "ccache" "mesa_shader_cache" "go-build" "pip" "flatpak" "yay")
+declare -A ORPHAN_EXACT=() ORPHAN_COMPONENT=()
 
-# Helper function: exclude_path
-exclude_path() {
-    local p="$1"
-    [[ -n "${EXCLUDED_PATHS[$p]:-}" ]] && return 0
-    printf '%s\n' "$p" >> "$EXCLUDE_FILE"
-    EXCLUDED_PATHS["$p"]=1
+orphan_normalize() {
+    local LC_ALL=C
+    ORPHAN_KEY="${1,,}"
+    ORPHAN_KEY="${ORPHAN_KEY//[^a-z0-9]/}"
 }
-declare -A INSTALLED_SET=()
-while IFS= read -r pkg; do
-    k=$(normalize_key "$pkg")
-    [[ -n "$k" ]] && INSTALLED_SET["$k"]=1
-done < <(pacman -Qq 2> /dev/null || true)
-while IFS= read -r appid; do
-    [[ -z "$appid" ]] && continue
-    k_full=$(normalize_key "$appid")
-    k_last=$(normalize_key "${appid##*.}")
-    [[ -n "$k_full" ]] && INSTALLED_SET["$k_full"]=1
-    [[ -n "$k_last" ]] && INSTALLED_SET["$k_last"]=1
-done < <(flatpak list --app --columns=application 2> /dev/null || true)
-SCAN_DIRS=("$HOME/.config" "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state")
-KEEP_BASENAMES=("Trash" "dconf" "gtk-3.0" "gtk-4.0" "fontconfig" "pulse" "pipewire" "codex-runtimes" "ccache" "mesa_shader_cache" "go-build" "pip" "flatpak" "yay")
 
-# Helper function: is_kept_basename.
-is_kept_basename() {
-    local b="$1"
-    for k in "${KEEP_BASENAMES[@]}"; do [[ "$b" == "$k" ]] && return 0; done
+orphan_build_index() {
+    local packages="$1" flatpaks="$2" name key base component
+    local -a components=()
+    ORPHAN_EXACT=()
+    ORPHAN_COMPONENT=()
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        orphan_normalize "$name"; key="$ORPHAN_KEY"
+        [[ -n "$key" ]] || continue
+        ORPHAN_EXACT["$key"]="$name"
+        base="${name,,}"
+        while [[ "$base" =~ -(bin|git|svn|hg|nightly|beta|stable)$ ]]; do
+            base="${base%-*}"
+        done
+        orphan_normalize "$base"; key="$ORPHAN_KEY"
+        [[ -n "$key" ]] && ORPHAN_COMPONENT["$key"]="$name"
+        IFS='-._' read -r -a components <<< "$base"
+        for component in "${components[@]}"; do
+            orphan_normalize "$component"; key="$ORPHAN_KEY"
+            ((${#key} >= 4)) && ORPHAN_COMPONENT["$key"]="$name"
+        done
+    done <<< "$packages"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$ ]] || continue
+        orphan_normalize "$name"; key="$ORPHAN_KEY"
+        ORPHAN_EXACT["$key"]="$name"
+        orphan_normalize "${name##*.}"; key="$ORPHAN_KEY"
+        [[ -n "$key" ]] && ORPHAN_EXACT["$key"]="$name"
+    done <<< "$flatpaks"
+    return 0
+}
+
+orphan_is_kept() {
+    local name="$1" kept
+    for kept in "${ORPHAN_KEEP_BASENAMES[@]}"; do
+        [[ "$name" == "$kept" ]] && return 0
+    done
     return 1
 }
-: "${ORPHAN_FUZZY:=1}"
 
-# Helper function: matches_installed.
-matches_installed() {
-    local base="$1"
+# On success, expose the matching package in ORPHAN_MATCH.
+orphan_matches_installed() {
     local key
-    key=$(normalize_key "$base")
-    [[ ${#key} -lt 3 ]] && return 0
-    [[ -n "${INSTALLED_SET[$key]:-}" ]] && return 0
-    if ((ORPHAN_FUZZY == 1)); then
-        local k
-        for k in "${!INSTALLED_SET[@]}"; do
-            [[ ${#k} -lt 4 ]] && continue
-            [[ "$key" == *"$k"* || "$k" == *"$key"* ]] && return 0
+    ORPHAN_MATCH=""
+    orphan_normalize "$1"; key="$ORPHAN_KEY"
+    [[ -n "$key" ]] || return 1
+    if [[ -n "${ORPHAN_EXACT[$key]:-}" ]]; then
+        ORPHAN_MATCH="${ORPHAN_EXACT[$key]}"
+    elif [[ "$ORPHAN_FUZZY" == 1 && -n "${ORPHAN_COMPONENT[$key]:-}" ]]; then
+        ORPHAN_MATCH="${ORPHAN_COMPONENT[$key]}"
+    fi
+    [[ -n "$ORPHAN_MATCH" ]]
+}
+
+# The exact suffix is metadata, not part of the actual directory name.
+orphan_parse_entry() {
+    ORPHAN_ENTRY="${1%$'\r'}"
+    ORPHAN_ENTRY="${ORPHAN_ENTRY#"${ORPHAN_ENTRY%%[![:space:]]*}"}"
+    ORPHAN_ENTRY="${ORPHAN_ENTRY%"${ORPHAN_ENTRY##*[![:space:]]}"}"
+    ORPHAN_EXEMPT=false
+    [[ -n "$ORPHAN_ENTRY" && "$ORPHAN_ENTRY" != \#* ]] || return 1
+    if [[ "$ORPHAN_ENTRY" == *'   *' ]]; then
+        ORPHAN_ENTRY="${ORPHAN_ENTRY%'   *'}"
+        ORPHAN_EXEMPT=true
+    fi
+    [[ -n "$ORPHAN_ENTRY" ]]
+}
+
+EXCLUDE_FILE="$HOME/.orphaned_home_apps.exclude"
+# Do not interpret an inventory failure as an empty list of installed apps.
+if ! orphan_packages="$(LC_ALL=C pacman -Qq 2>/dev/null)" || [[ -z "$orphan_packages" ]] ||
+   ! orphan_flatpaks="$(LC_ALL=C flatpak list --app --columns=application 2>/dev/null)"; then
+    echo -e "${yellow}Package inventory unavailable; orphaned app cleanup skipped.${reset}"
+elif [[ -L "$EXCLUDE_FILE" || ( -e "$EXCLUDE_FILE" && ! -f "$EXCLUDE_FILE" ) ]] ||
+     ! touch -- "$EXCLUDE_FILE" || ! chmod 600 -- "$EXCLUDE_FILE" || [[ ! -r "$EXCLUDE_FILE" || ! -w "$EXCLUDE_FILE" ]]; then
+    echo -e "${yellow}Exclusion list unavailable/unsafe; orphaned app cleanup skipped.${reset}"
+else
+    orphan_build_index "$orphan_packages" "$orphan_flatpaks"
+    declare -A EXCLUDED_PATHS=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        orphan_parse_entry "$line" || continue
+        EXCLUDED_PATHS["$ORPHAN_ENTRY"]=1
+    done < "$EXCLUDE_FILE"
+
+    # New explicit 'exclude forever' decisions are permanently protected.
+    exclude_path() {
+        local p="$1"
+        [[ -n "${EXCLUDED_PATHS[$p]:-}" ]] && return 0
+        # A manually edited list may not end in a newline.
+        if [[ -s "$EXCLUDE_FILE" && -n "$(tail -c 1 -- "$EXCLUDE_FILE")" ]]; then
+            printf '\n' >> "$EXCLUDE_FILE" || return 1
+        fi
+        printf '%s   *\n' "$p" >> "$EXCLUDE_FILE" || return 1
+        EXCLUDED_PATHS["$p"]=1
+    }
+    SCAN_DIRS=("$HOME/.config" "$HOME/.cache" "$HOME/.local/share" "$HOME/.local/state")
+    CANDIDATES=()
+    for dir in "${SCAN_DIRS[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r -d '' entry; do
+            base=${entry##*/}
+            orphan_is_kept "$base" && continue
+            orphan_normalize "$base"
+            ((${#ORPHAN_KEY} < 3)) && continue
+            orphan_matches_installed "$base" && continue
+            entry_real=$(realpath -e -- "$entry" 2> /dev/null || printf '%s' "$entry")
+            [[ -n "${EXCLUDED_PATHS[$entry_real]:-}" ]] && continue
+            CANDIDATES+=("$entry_real")
+        done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -print0 2> /dev/null)
+    done
+    mkdir -p /tmp/manjaro
+    outfile=$(mktemp -p /tmp/manjaro orphaned_home_apps.XXXXXX.txt 2> /dev/null || echo "/tmp/manjaro/orphaned_home_apps.txt")
+    printf "%s\n" "${CANDIDATES[@]}" > "$outfile"
+    DELETED_ANY=false
+    if ((${#CANDIDATES[@]} == 0)); then
+        echo -e "${green}No orphaned app configs detected.${reset}"
+    else
+        echo -e "${yellow}Probable orphaned app directories found: ${orange}${#CANDIDATES[@]}${reset}"
+        echo -e "${gray}Saved list:${reset} ${orange}$outfile${reset}"
+        echo -e "${gray}Exclude list:${reset} ${orange}$EXCLUDE_FILE${reset}"
+        for candidate in "${CANDIDATES[@]}"; do
+            [[ -d "$candidate" ]] || continue
+            cand_real=$(realpath -e -- "$candidate" 2> /dev/null || printf '%s' "$candidate")
+            case "$cand_real" in
+                "$HOME/.config/"* | "$HOME/.cache/"* | "$HOME/.local/share/"* | "$HOME/.local/state/"*) ;;
+                *)
+                    echo -e "${red}Refusing to touch outside scan roots:${reset} ${orange}$cand_real${reset}"
+                    continue
+                    ;;
+            esac
+            echo -e "$cand_real"
+            echo -ne "${yellow}(e)xclude forever  (d)elete permanently  (s)kip: ${reset}"
+            read -r action || break
+            case "${action,,}" in
+                e | "")
+                    if exclude_path "$cand_real"; then
+                        echo -e "${green}Excluded permanently:${reset} ${orange}$cand_real${reset}"
+                    else
+                        echo -e "${red}Could not save exclusion:${reset} ${orange}$cand_real${reset}"
+                    fi
+                    ;;
+                d)
+                    if [[ ! -L "$candidate" && -d "$candidate" ]] &&
+                       [[ "$(realpath -e -- "$candidate" 2>/dev/null)" == "$cand_real" ]] &&
+                       rm -rf -- "$cand_real"; then
+                        echo -e "${green}Deleted:${reset} ${orange}$cand_real${reset}"
+                        DELETED_ANY=true
+                    else
+                        echo -e "${red}Failed to delete:${reset} ${orange}$cand_real${reset}"
+                    fi
+                    ;;
+                *)
+                    echo -e "${yellow}Skipped:${reset} ${orange}$cand_real${reset}"
+                    ;;
+            esac
         done
     fi
-    return 1
-}
-CANDIDATES=()
-for dir in "${SCAN_DIRS[@]}"; do
-    [[ -d "$dir" ]] || continue
-    while IFS= read -r -d '' entry; do
-        base=${entry##*/}
-        is_kept_basename "$base" && continue
-        matches_installed "$base" && continue
-        entry_real=$(realpath -e -- "$entry" 2> /dev/null || printf '%s' "$entry")
-        [[ -n "${EXCLUDED_PATHS[$entry_real]:-}" ]] && continue
-        CANDIDATES+=("$entry_real")
-    done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d -print0 2> /dev/null)
-done
-mkdir -p /tmp/manjaro
-outfile=$(mktemp -p /tmp/manjaro orphaned_home_apps.XXXXXX.txt 2> /dev/null || echo "/tmp/manjaro/orphaned_home_apps.txt")
-printf "%s\n" "${CANDIDATES[@]}" > "$outfile"
-DELETED_ANY=false
-if ((${#CANDIDATES[@]} == 0)); then
-    echo -e "${green}No orphaned app configs detected.${reset}"
-else
-    echo -e "${yellow}Probable orphaned app directories found: ${orange}${#CANDIDATES[@]}${reset}"
-    echo -e "${gray}Saved list:${reset} ${orange}$outfile${reset}"
-    echo -e "${gray}Exclude list:${reset} ${orange}$EXCLUDE_FILE${reset}"
-    for candidate in "${CANDIDATES[@]}"; do
-        [[ -d "$candidate" ]] || continue
-        cand_real=$(realpath -e -- "$candidate" 2> /dev/null || printf '%s' "$candidate")
-        case "$cand_real" in
-            "$HOME/.config/"* | "$HOME/.cache/"* | "$HOME/.local/share/"* | "$HOME/.local/state/"*) ;;
-            *)
-                echo -e "${red}Refusing to touch outside scan roots:${reset} ${orange}$cand_real${reset}"
-                continue
-                ;;
-        esac
-        echo -e "$cand_real"
-        echo -ne "${yellow}(e)xclude forever  (d)elete permanently  (s)kip: ${reset}"
-        read -r action
-        case "${action,,}" in
-            e | "")
-                exclude_path "$cand_real"
-                echo -e "${green}Excluded:${reset} ${orange}$cand_real${reset}"
-                ;;
-            d)
-                if rm -rf -- "$cand_real"; then
-                    echo -e "${green}Deleted:${reset} ${orange}$cand_real${reset}"
-                    DELETED_ANY=true
-                else
-                    echo -e "${red}Failed to delete:${reset} ${orange}$cand_real${reset}"
-                fi
-                ;;
-            *)
-                echo -e "${yellow}Skipped:${reset} ${orange}$cand_real${reset}"
-                ;;
-        esac
-    done
-fi
-if $DELETED_ANY; then
-    echo -e "${green}Orphaned app configs cleaned.${reset}"
+    if $DELETED_ANY; then
+        echo -e "${green}Orphaned app configs cleaned.${reset}"
+    fi
 fi
 
 # Targeted cleanup inside protected ~/.cache
@@ -3074,14 +3213,6 @@ cache_freed_human="$(
 )"
 
 echo -e "${green}Safe user cache cleanup complete:${reset} ${orange}${cache_freed_human}${reset} freed"
-
-# Clean yay package cache
-if ! run_command bash -c "yes | yay -Scc"; then
-    echo -e "${red}Failed to clean package cache with yay -Scc, trying manual cache deletion...${reset}"
-    run_command rm -rf "$HOME/.cache/yay/"*
-fi
-
-
 
 ((++current_step))
 show_progress $current_step $total_steps
@@ -3338,22 +3469,23 @@ list_flatpaks_with_repo_check() {
         echo -e "${red}Repo package list not found! Run pacman -Sl > $repo_file first.${reset}"
         return 1
     fi
-    local repo_file_lower="/tmp/manjaro/repo_pkgs_lower.txt"
-    if [[ ! -f "$repo_file_lower" || "$repo_file_lower" -ot "$repo_file" ]]; then
-        tr '[:upper:]' '[:lower:]' < "$repo_file" > "$repo_file_lower"
-    fi
+    local -a flatpaks=()
     mapfile -t flatpaks < <(flatpak list --app --columns=application 2> /dev/null | sort)
     if ((${#flatpaks[@]} == 0)); then
         echo -e "${green}No Flatpaks installed.${reset}"
         return 0
     fi
     echo -e "${cyan}Flatpaks:${reset} ${orange}${#flatpaks[@]}${reset}"
+    local width=0 app app_base
     for app in "${flatpaks[@]}"; do
-        local app_base="${app##*.}"
-        if grep -qiF "$app_base" "$repo_file_lower"; then
-            echo -e "${app} ${orange}in Manjaro repos${reset}"
+        ((${#app} > width)) && width=${#app}
+    done
+    for app in "${flatpaks[@]}"; do
+        app_base="$(flatpak_repo_basename "$app")"
+        if repo_exact_package_name "$app_base" "$repo_file" >/dev/null; then
+            printf '%s    %b\n' "$app" "${orange}in Manjaro repos${reset}"
         else
-            echo "$app"
+            printf '%s\n' "$app"
         fi
     done
 }
@@ -3365,34 +3497,33 @@ list_aur_with_repo_check() {
         echo -e "${red}Repo package list not found! Run pacman -Sl > $repo_file first.${reset}"
         return 1
     fi
-    local repo_file_lower="/tmp/manjaro/repo_pkgs_lower.txt"
-    if [[ ! -f "$repo_file_lower" || "$repo_file_lower" -ot "$repo_file" ]]; then
-        tr '[:upper:]' '[:lower:]' < "$repo_file" > "$repo_file_lower"
-    fi
-    local defaultsuffixes=(
+    local -a defaultsuffixes=(
         -git -bin -vcs -aur -devel -nightly -wayland -stable -legacy -nox
         -gtk2 -gtk3 -gtk4 -qt4 -qt5 -qt6 -beta -alpha
     )
-    local suffixes=("${defaultsuffixes[@]}")
+    local -a aurpkgs=()
     mapfile -t aurpkgs < <(pacman -Qm | awk '{print $1}' | sort)
     if ((${#aurpkgs[@]} == 0)); then
         echo -e "${green}No AUR packages installed.${reset}"
         return 0
     fi
     echo -e "${cyan}AUR packages:${reset} ${orange}${#aurpkgs[@]}${reset}"
+    local width=0 pkg base suf
     for pkg in "${aurpkgs[@]}"; do
-        local base="$pkg"
-        local suf
-        for suf in "${suffixes[@]}"; do
+        ((${#pkg} > width)) && width=${#pkg}
+    done
+    for pkg in "${aurpkgs[@]}"; do
+        base="$pkg"
+        for suf in "${defaultsuffixes[@]}"; do
             if [[ "$base" == *"$suf" ]]; then
-                base="${base%$suf}"
+                base="${base%"$suf"}"
                 break
             fi
         done
-        if grep -qiF "$base" "$repo_file_lower" || grep -qiF "$pkg" "$repo_file_lower"; then
-            echo -e "${pkg} ${orange}in Manjaro repos${reset}"
+        if repo_exact_package_name "$base" "$repo_file" >/dev/null || repo_exact_package_name "$pkg" "$repo_file" >/dev/null; then
+            printf '%s    %b\n' "$pkg" "${orange}in Manjaro repos${reset}"
         else
-            echo "$pkg"
+            printf '%s\n' "$pkg"
         fi
     done
 }
